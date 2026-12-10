@@ -335,7 +335,7 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
                   className={`flex items-center gap-2 p-2 rounded-lg border text-right transition ${active ? 'border-emerald-500 bg-emerald-50 ring-1 ring-emerald-500' : 'border-slate-200 hover:border-slate-300 bg-white'}`}
                 >
                   {v.icon ? (
-                    <img src={v.icon} alt="" className="w-14 h-9 object-cover rounded border border-slate-200 bg-slate-100 shrink-0" />
+                    <img src={v.icon} alt="" className={`object-cover rounded border border-slate-200 bg-slate-100 shrink-0 ${v.heightMm > v.widthMm ? 'w-8 h-11' : 'w-14 h-9'}`} />
                   ) : (
                     <div className="w-14 h-9 rounded border border-slate-200 bg-slate-100 flex items-center justify-center text-[10px] text-slate-500 shrink-0">{k === 'passport' ? 'جواز' : 'ID'}</div>
                   )}
