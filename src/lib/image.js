@@ -1,27 +1,32 @@
 let cvReadyPromise = null
 
-export function loadOpenCv() {
+export function loadOpenCv(timeoutMs = 12000) {
   if (window.cv && window.cv.Mat) return Promise.resolve(window.cv)
   if (cvReadyPromise) return cvReadyPromise
   cvReadyPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('OpenCV load timeout')), timeoutMs)
+    const done = (fn, val) => { clearTimeout(timer); fn(val) }
     const existing = document.querySelector('script[data-opencv]')
     if (existing) {
-      existing.addEventListener('load', () => waitForCv(resolve, reject))
-      existing.addEventListener('error', () => reject(new Error('فشل تحميل OpenCV')))
+      existing.addEventListener('load', () => waitForCv((v) => done(resolve, v), (e) => done(reject, e), timer))
+      existing.addEventListener('error', () => done(reject, new Error('فشل تحميل OpenCV')))
       return
     }
     const script = document.createElement('script')
     script.src = 'https://docs.opencv.org/4.x/opencv.js'
     script.async = true
     script.dataset.opencv = 'true'
-    script.onload = () => waitForCv(resolve, reject)
-    script.onerror = () => reject(new Error('فشل تحميل OpenCV'))
+    script.onload = () => waitForCv((v) => done(resolve, v), (e) => done(reject, e), timer)
+    script.onerror = () => done(reject, new Error('فشل تحميل OpenCV'))
     document.body.appendChild(script)
+  }).catch((e) => {
+    cvReadyPromise = null
+    throw e
   })
   return cvReadyPromise
 }
 
-function waitForCv(resolve, reject) {
+function waitForCv(resolve, reject, timer) {
   const cv = window.cv
   if (!cv) return reject(new Error('OpenCV غير متاح'))
   if (cv.Mat) return resolve(cv)
@@ -30,9 +35,6 @@ function waitForCv(resolve, reject) {
     if (typeof prev === 'function') prev()
     resolve(cv)
   }
-  setTimeout(() => {
-    if (window.cv && window.cv.Mat) resolve(window.cv)
-  }, 8000)
 }
 
 export function readFileAsDataUrl(file) {

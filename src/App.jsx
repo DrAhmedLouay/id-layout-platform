@@ -52,10 +52,7 @@ export default function App() {
     }
   }, [cvStatus])
 
-  useEffect(() => {
-    // pre-load opencv in background
-    ensureCv()
-  }, []) // eslint-disable-line
+  // OpenCV is loaded on demand when the first image is processed to avoid freezing the page.
 
   const updateItem = (id, patch) => {
     setItems(prev => prev.map(it => it.id === id ? { ...it, ...patch } : it))
