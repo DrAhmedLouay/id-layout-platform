@@ -309,17 +309,17 @@ export default function App() {
       )}
       {/* Header */}
       <header className="no-print bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-[1600px] mx-auto px-4 py-3 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+        <div className="max-w-[1600px] mx-auto px-3 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
               <CreditCard size={22} />
             </div>
-            <div>
-              <h1 className="text-lg font-bold text-slate-900">منظم الهويات والجوازات</h1>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 leading-tight">منظم الهويات والجوازات</h1>
               <p className="text-xs text-slate-500">استخراج تلقائي للحدود وترتيب على A4 جاهز للطباعة</p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="no-print text-xs px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700">استخراج تلقائي (محلي)</span>
             <button onClick={onPrint} className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm">
               <Printer size={16} /> طباعة
@@ -338,15 +338,15 @@ export default function App() {
         </div>
       )}
 
-      <div className="max-w-[1600px] mx-auto p-4 grid grid-cols-1 xl:grid-cols-[420px_1fr] gap-4">
+      <div className="max-w-[1600px] mx-auto p-3 sm:p-4 grid grid-cols-1 xl:grid-cols-[440px_minmax(0,1fr)] gap-4 items-start">
         {/* Left panel: controls + items */}
-        <div className="no-print space-y-4">
+        <div className="no-print space-y-4 xl:sticky xl:top-[76px] xl:max-h-[calc(100vh-92px)] xl:overflow-y-auto xl:pr-1">
           <SettingsPanel settings={settings} setSettings={setSettings} applyPreset={applyPreset} />
 
           <div className="bg-white rounded-xl border border-slate-200 p-4">
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
               <h2 className="font-semibold text-slate-800 flex items-center gap-2"><ImagePlus size={18} /> الوثائق</h2>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-900 text-white text-sm cursor-pointer hover:bg-slate-800">
                   <Upload size={15} />
                   استيراد صور
@@ -391,7 +391,7 @@ export default function App() {
             <p className="text-xs text-slate-500 mb-3">{sides === 1 ? 'اختر صورة واحدة لكل وثيقة (وجه واحد). يمكنك اختيار عدة صور دفعة واحدة.' : 'اختر صورتين لكل وثيقة (أمامي ثم خلفي). يمكنك أيضاً اختيار عدة صور دفعة واحدة وسيتم توزيعها تلقائياً.'}</p>
             <p className="text-[11px] text-slate-500 mb-3">يمكنك تغيير “نوع الوثيقة” من الإعدادات قبل الإضافة لإدراج نماذج مختلفة في نفس الصفحة.</p>
 
-            <div className="space-y-3 max-h-[60vh] overflow-auto pr-1">
+            <div className="space-y-3 max-h-[45vh] xl:max-h-[38vh] overflow-y-auto pr-1">
               {items.map((item, idx) => (
                 <ItemCard
                   key={item.id}
@@ -419,7 +419,7 @@ export default function App() {
 
         {/* Right: A4 preview */}
         <div className="space-y-4">
-          <div className="no-print flex items-center justify-between">
+          <div className="no-print flex flex-col sm:flex-row sm:items-center justify-between gap-1">
             <div className="text-sm text-slate-600">
               معاينة A4 — {layout.pages.length} صفحة • {items.length} وثيقة • {sides === 1 ? 'وجه واحد لكل وثيقة' : 'كل صف = أمامي + خلفي'}
             </div>
@@ -428,7 +428,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="space-y-6 overflow-auto pb-8">
+          <div className="space-y-6 overflow-x-auto pb-8 -mx-1 px-1">
             {layout.pages.map((page, pIdx) => (
               <A4Page
                 key={pIdx}
@@ -654,11 +654,12 @@ function A4Page({ pageIndex, page, layout, settings, annotations, onAnnPointerDo
   const rows = page?.rows || []
 
   return (
-    <div className="flex justify-center">
+    <div className="flex justify-center min-w-max sm:min-w-0">
       <div
         className="print-area bg-white shadow-lg relative"
         style={{
           width: mm(A4.widthMm),
+          minWidth: mm(A4.widthMm),
           height: mm(A4.heightMm),
           padding: mm(margin),
           boxSizing: 'border-box',
