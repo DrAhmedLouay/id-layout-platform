@@ -154,6 +154,11 @@ export default function App() {
 
   const resetItemPos = (id) => updateItem(id, { dxMm: 0, dyMm: 0 })
 
+  const changeItemPreset = (id, presetKey) => {
+    const d = presetDims(presetKey)
+    setItems(prev => prev.map(it => it.id === id ? { ...it, preset: d.preset, widthMm: d.widthMm, heightMm: d.heightMm, sides: d.sides } : it))
+  }
+
   const rotateSide = async (id, side) => {
     const it = items.find(x => x.id === id)
     if (!it || !it[side]?.processed) return
@@ -376,7 +381,7 @@ export default function App() {
                   item={item}
                   index={idx}
                   total={items.length}
-                  sides={sides}
+                  sides={item.sides || 2}
                   onFile={handleFile}
                   onRemove={removeItem}
                   onMove={moveItem}
@@ -387,6 +392,7 @@ export default function App() {
                   onReprocess={reprocessSide}
                   onManualCrop={openManualCrop}
                   onRename={(id, name) => updateItem(id, { name })}
+                  onChangePreset={changeItemPreset}
                 />
               ))}
             </div>
@@ -484,7 +490,7 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
   )
 }
 
-function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveTo, onNudge, onResetPos, onRotate, onReprocess, onManualCrop, onRename }) {
+function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveTo, onNudge, onResetPos, onRotate, onReprocess, onManualCrop, onRename, onChangePreset }) {
   return (
     <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
       <div className="flex items-center justify-between gap-2 mb-2">
@@ -500,6 +506,18 @@ function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveT
             <Trash2 size={15} />
           </button>
         </div>
+      </div>
+      <div className="mb-2">
+        <label className="text-[11px] text-slate-500 block mb-1">نوع هذه الوثيقة</label>
+        <select
+          value={item.preset || 'national_id'}
+          onChange={(e) => onChangePreset(item.id, e.target.value)}
+          className="w-full border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
+        >
+          {Object.entries(PRESETS).filter(([k]) => k !== 'custom').map(([k, v]) => (
+            <option key={k} value={k}>{v.label}</option>
+          ))}
+        </select>
       </div>
       <div className={sides === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
         <SideSlot label={sides === 1 ? "صورة الوثيقة" : "الوجه الأمامي"} side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
