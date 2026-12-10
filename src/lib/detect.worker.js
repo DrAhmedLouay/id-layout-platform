@@ -11,68 +11,66 @@ self.onmessage = (e) => {
 }
 
 function detectAndWarp(srcBuf, w, h, targetRatio) {
+  // srcBuf is a Uint8ClampedArray (RGBA) transferred
   const src = new Uint8ClampedArray(srcBuf)
-  const maxDet = 1000
+  // downscale for detection
+  const maxDet = 700
   const scale = Math.min(1, maxDet / Math.max(w, h))
   const dw = Math.round(w * scale)
   const dh = Math.round(h * scale)
   const small = resizeRGBA(src, w, h, dw, dh)
   const gray = toGray(small, dw, dh)
-  const blur = boxBlur(gray, dw, dh, 1)
+  const mask = foregroundMask(gray, dw, dh)
 
-  const candidates = []
-  // Strategy 1: edge magnitude mask
-  const m1 = edgeMask(blur, dw, dh)
-  const q1 = findQuad(m1, dw, dh, targetRatio)
-  if (q1) candidates.push(q1)
-
-  // Strategy 2: Otsu threshold (both polarities)
-  const otsu = otsuThreshold(blur)
-  const binA = thresholdMask(blur, dw, dh, otsu, false)
-  const binB = thresholdMask(blur, dw, dh, otsu, true)
-  const q2 = findQuad(closeMask(binA, dw, dh, 3), dw, dh, targetRatio)
-  if (q2) candidates.push(q2)
-  const q3 = findQuad(closeMask(binB, dw, dh, 3), dw, dh, targetRatio)
-  if (q3) candidates.push(q3)
-
-  // Strategy 3: adaptive-ish (mean based) thresholds
-  for (const delta of [-15, 0, 15]) {
-    const t = clamp(otsu + delta, 20, 235)
-    const b1 = closeMask(thresholdMask(blur, dw, dh, t, false), dw, dh, 2)
-    const b2 = closeMask(thresholdMask(blur, dw, dh, t, true), dw, dh, 2)
-    const qa = findQuad(b1, dw, dh, targetRatio)
-    if (qa) candidates.push(qa)
-    const qb = findQuad(b2, dw, dh, targetRatio)
-    if (qb) candidates.push(qb)
-  }
-
-  // Strategy 4: Canny-like strong edges
-  const canny = cannyMask(blur, dw, dh)
-  const q4 = findQuad(closeMask(canny, dw, dh, 3), dw, dh, targetRatio)
-  if (q4) candidates.push(q4)
-
-  // pick best candidate
-  let best = null
-  for (const c of candidates) {
-    if (!best || c.score > best.score) best = c
-  }
-
-  if (!best) {
+  const quad = findQuad(mask, dw, dh)
+  if (!quad) {
+    // no detection: return original
     return { buffer: src.buffer, width: w, height: h, detected: false }
   }
 
   // scale quad back to original coords
-  let quad = best.quad.map(p => ({ x: p.x / scale, y: p.y / scale }))
-  quad = orderPoints(quad)
-  quad = alignQuadToTarget(quad, targetRatio)
+  const sQuad = quad.map(p => ({ x: p.x / scale, y: p.y / scale }))
+  let [tl, tr, br, bl] = orderPoints(sQuad)
 
-  const dims = computeOutputSize(quad, targetRatio)
-  let outW = dims.w
-  let outH = dims.h
+  const widthA = dist(br, bl)
+  const widthB = dist(tr, tl)
+  const maxWRaw = Math.max(widthA, widthB)
+  const heightA = dist(tr, br)
+  const heightB = dist(tl, bl)
+  const maxHRaw = Math.max(heightA, heightB)
 
-  // inset slightly to remove border/background bleed
-  const insetFrac = 0.006
-  const srcQuad = insetQuad(quad, w, h, insetFrac)
+  if (maxWRaw < 80 || maxHRaw < 50) {
+    return { buffer: src.buffer, width: w, height: h, detected: false }
+  }
+
+  // Determine orientation and enforce exact target aspect ratio so output is parallel to placeholder.
+  const quadIsLandscape = maxWRaw >= maxHRaw
+  const targetIsLandscape = targetRatio >= 1
+  // If orientations mismatch, rotate the quad mapping by 90deg (swap corners)
+  if (quadIsLandscape !== targetIsLandscape) {
+    // rotate corner assignment: tl,tr,br,bl -> tr,br,bl,tl
+    [tl, tr, br, bl] = [tr, br, bl, tl]
+  }
+
+  // compute output size: use longer detected side as base, force exact ratio
+  const baseW = Math.max(maxWRaw, maxHRaw)
+  let outW, outH
+  if (targetIsLandscape) {
+    outW = Math.round(baseW)
+    outH = Math.round(outW / targetRatio)
+  } else {
+    outH = Math.round(baseW)
+    outW = Math.round(outH * targetRatio)
+  }
+  outW = clamp(outW, 200, 2200)
+  outH = clamp(outH, 120, 2200)
+  // re-snap exact ratio after clamp
+  if (targetIsLandscape) outH = Math.max(120, Math.round(outW / targetRatio))
+  else outW = Math.max(120, Math.round(outH * targetRatio))
+
+  // small inset to remove background edge bleed
+  const inset = Math.max(1, Math.round(Math.min(outW, outH) * 0.008))
+  const srcQuad = insetQuad([tl, tr, br, bl], w, h, 0.004)
 
   const out = warpPerspective(src, w, h, srcQuad, outW, outH)
   const enhanced = enhance(out, outW, outH)
@@ -106,6 +104,7 @@ function toGray(rgba, w, h) {
 }
 
 function boxBlur(gray, w, h, r) {
+  // simple separable box blur
   const tmp = new Uint16Array(w * h)
   const out = new Uint8Array(w * h)
   const size = r * 2 + 1
@@ -134,120 +133,33 @@ function boxBlur(gray, w, h, r) {
 
 function clamp(v, a, b) { return v < a ? a : (v > b ? b : v) }
 
-function edgeMask(gray, w, h) {
+function foregroundMask(gray, w, h) {
+  const blur = boxBlur(gray, w, h, 2)
+  // Sobel magnitude
   const mag = new Uint8Array(w * h)
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const i = y * w + x
-      const gx = -gray[i - w - 1] - 2 * gray[i - 1] - gray[i + w - 1] + gray[i - w + 1] + 2 * gray[i + 1] + gray[i + w + 1]
-      const gy = -gray[i - w - 1] - 2 * gray[i - w] - gray[i - w + 1] + gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1]
-      mag[i] = Math.min(255, (Math.abs(gx) + Math.abs(gy)) >> 2)
+      const gx = -blur[i - w - 1] - 2 * blur[i - 1] - blur[i + w - 1] + blur[i - w + 1] + 2 * blur[i + 1] + blur[i + w + 1]
+      const gy = -blur[i - w - 1] - 2 * blur[i - w] - blur[i - w + 1] + blur[i + w - 1] + 2 * blur[i + w] + blur[i + w + 1]
+      const m = Math.min(255, (Math.abs(gx) + Math.abs(gy)) >> 2)
+      mag[i] = m
     }
   }
+  // threshold: Otsu-ish simple adaptive
   let sum = 0; for (let i = 0; i < mag.length; i++) sum += mag[i]
   const mean = sum / mag.length
   let variance = 0; for (let i = 0; i < mag.length; i++) { const d = mag[i] - mean; variance += d * d }
   const std = Math.sqrt(variance / mag.length)
-  const thresh = Math.max(10, Math.min(70, mean + std * 0.9))
+  const thresh = Math.max(10, Math.min(60, mean + std * 0.8))
+
   const bin = new Uint8Array(w * h)
   for (let i = 0; i < mag.length; i++) bin[i] = mag[i] > thresh ? 1 : 0
-  return closeMask(bin, w, h, 2)
-}
 
-function otsuThreshold(gray) {
-  const hist = new Uint32Array(256)
-  for (let i = 0; i < gray.length; i++) hist[gray[i]]++
-  const total = gray.length
-  let sum = 0
-  for (let i = 0; i < 256; i++) sum += i * hist[i]
-  let sumB = 0, wB = 0, wF = 0, varMax = 0, threshold = 127
-  for (let t = 0; t < 256; t++) {
-    wB += hist[t]
-    if (wB === 0) continue
-    wF = total - wB
-    if (wF === 0) break
-    sumB += t * hist[t]
-    const mB = sumB / wB
-    const mF = (sum - sumB) / wF
-    const between = wB * wF * (mB - mF) * (mB - mF)
-    if (between > varMax) { varMax = between; threshold = t }
-  }
-  return threshold
-}
-
-function thresholdMask(gray, w, h, t, invert) {
-  const out = new Uint8Array(w * h)
-  for (let i = 0; i < gray.length; i++) {
-    const v = gray[i] > t ? 1 : 0
-    out[i] = invert ? (1 - v) : v
-  }
-  return out
-}
-
-function cannyMask(gray, w, h) {
-  // simple sobel + non-max suppression-lite + hysteresis
-  const mag = new Uint16Array(w * h)
-  const dir = new Uint8Array(w * h) // 0:0deg,1:45,2:90,3:135
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x
-      const gx = -gray[i - w - 1] - 2 * gray[i - 1] - gray[i + w - 1] + gray[i - w + 1] + 2 * gray[i + 1] + gray[i + w + 1]
-      const gy = -gray[i - w - 1] - 2 * gray[i - w] - gray[i - w + 1] + gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1]
-      mag[i] = Math.abs(gx) + Math.abs(gy)
-      const ag = Math.abs(gx)
-      const ay = Math.abs(gy)
-      if (ay <= 0.4142 * ag) dir[i] = 0
-      else if (ay >= 2.4142 * ag) dir[i] = 2
-      else dir[i] = (gx * gy > 0) ? 1 : 3
-    }
-  }
-  // NMS
-  const nms = new Uint16Array(w * h)
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x
-      const m = mag[i]
-      let m1 = 0, m2 = 0
-      const d = dir[i]
-      if (d === 0) { m1 = mag[i - 1]; m2 = mag[i + 1] }
-      else if (d === 1) { m1 = mag[i - w + 1]; m2 = mag[i + w - 1] }
-      else if (d === 2) { m1 = mag[i - w]; m2 = mag[i + w] }
-      else { m1 = mag[i - w - 1]; m2 = mag[i + w + 1] }
-      nms[i] = (m >= m1 && m >= m2) ? m : 0
-    }
-  }
-  // thresholds
-  let sum = 0, cnt = 0
-  for (let i = 0; i < nms.length; i++) { if (nms[i] > 0) { sum += nms[i]; cnt++ } }
-  const mean = cnt ? sum / cnt : 0
-  const hi = Math.max(40, mean * 1.5)
-  const lo = hi * 0.4
-  const out = new Uint8Array(w * h)
-  const stack = []
-  for (let i = 0; i < nms.length; i++) {
-    if (nms[i] >= hi) { out[i] = 2; stack.push(i) }
-    else if (nms[i] >= lo) { out[i] = 1 }
-  }
-  while (stack.length) {
-    const i = stack.pop()
-    const x = i % w, y = (i / w) | 0
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        if (dx === 0 && dy === 0) continue
-        const nx = x + dx, ny = y + dy
-        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
-        const ni = ny * w + nx
-        if (out[ni] === 1) { out[ni] = 2; stack.push(ni) }
-      }
-    }
-  }
-  const bin = new Uint8Array(w * h)
-  for (let i = 0; i < out.length; i++) bin[i] = out[i] === 2 ? 1 : 0
-  return bin
-}
-
-function closeMask(bin, w, h, r) {
-  return erode(dilate(bin, w, h, r), w, h, r)
+  // dilate then erode (close) to fill gaps
+  const dil = dilate(bin, w, h, 2)
+  const closed = erode(dil, w, h, 2)
+  return closed
 }
 
 function dilate(bin, w, h, r) {
@@ -255,11 +167,12 @@ function dilate(bin, w, h, r) {
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       if (!bin[y * w + x]) continue
-      const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r)
-      const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r)
-      for (let ny = y0; ny <= y1; ny++) {
-        let row = ny * w
-        for (let nx = x0; nx <= x1; nx++) out[row + nx] = 1
+      for (let dy = -r; dy <= r; dy++) {
+        const ny = y + dy; if (ny < 0 || ny >= h) continue
+        for (let dx = -r; dx <= r; dx++) {
+          const nx = x + dx; if (nx < 0 || nx >= w) continue
+          out[ny * w + nx] = 1
+        }
       }
     }
   }
@@ -272,9 +185,8 @@ function erode(bin, w, h, r) {
     for (let x = r; x < w - r; x++) {
       let ok = 1
       for (let dy = -r; dy <= r && ok; dy++) {
-        const row = (y + dy) * w
         for (let dx = -r; dx <= r; dx++) {
-          if (!bin[row + (x + dx)]) { ok = 0; break }
+          if (!bin[(y + dy) * w + (x + dx)]) { ok = 0; break }
         }
       }
       out[y * w + x] = ok
@@ -283,15 +195,19 @@ function erode(bin, w, h, r) {
   return out
 }
 
-function findQuad(mask, w, h, targetRatio) {
+function findQuad(mask, w, h) {
+  // collect boundary points of foreground regions; pick largest component by bbox area
   const visited = new Uint8Array(w * h)
-  let best = null
+  let bestPts = null
+  let bestArea = 0
   const imgArea = w * h
+
   const dirs = [[1,0],[-1,0],[0,1],[0,-1]]
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const idx = y * w + x
       if (!mask[idx] || visited[idx]) continue
+      // BFS to collect component and its boundary
       const q = [idx]
       visited[idx] = 1
       let minX = x, maxX = x, minY = y, maxY = y, count = 0
@@ -313,64 +229,28 @@ function findQuad(mask, w, h, targetRatio) {
         }
         if (isBorder) boundary.push({ x: cx, y: cy })
       }
-      const areaBox = (maxX - minX) * (maxY - minY)
-      if (count < imgArea * 0.03 || areaBox < imgArea * 0.05) continue
-      const pts = subsample(boundary.length > 200 ? boundary : boundary, 2000)
-      const hull = convexHull(pts)
-      if (hull.length < 4) continue
-      const quad = simplifyToQuad(hull)
-      if (!quad) continue
-      const ordered = orderPoints(quad)
-      if (!isConvex(ordered)) continue
-      const area = polygonArea(ordered)
-      if (area < imgArea * 0.06 || area > imgArea * 0.98) continue
-      const score = scoreQuad(ordered, area, imgArea, targetRatio)
-      if (!best || score > best.score) best = { quad: ordered, score }
+      const area = (maxX - minX) * (maxY - minY)
+      if (count < imgArea * 0.03) continue // too small
+      if (area > bestArea) {
+        bestArea = area
+        bestPts = boundary.length > 0 ? boundary : q.map(i => ({ x: i % w, y: (i / w) | 0 }))
+      }
     }
   }
-  return best
-}
 
-function scoreQuad(quad, area, imgArea, targetRatio) {
-  const [tl, tr, br, bl] = quad
-  const wTop = dist(tl, tr), wBot = dist(bl, br)
-  const hL = dist(tl, bl), hR = dist(tr, br)
-  const wAvg = (wTop + wBot) / 2
-  const hAvg = (hL + hR) / 2
-  const aspect = Math.max(wAvg, hAvg) / Math.max(1, Math.min(wAvg, hAvg))
-  const tAspect = targetRatio >= 1 ? targetRatio : 1 / targetRatio
-  const aspectScore = 1 - Math.min(1, Math.abs(aspect - tAspect) / tAspect)
-  const rectArea = wAvg * hAvg
-  const rectangularity = Math.min(1, area / Math.max(1, rectArea))
-  const areaScore = Math.min(1, area / (imgArea * 0.6))
-  // angle score: how close corners are to 90deg
-  const ang = [angle(tl, tr, br), angle(tr, br, bl), angle(br, bl, tl), angle(bl, tl, tr)]
-  const angScore = 1 - Math.min(1, ang.reduce((s,a)=>s+Math.abs(a-90),0) / 120)
-  return aspectScore * 0.35 + rectangularity * 0.25 + areaScore * 0.2 + angScore * 0.2
-}
+  if (!bestPts || bestArea < imgArea * 0.05) return null
 
-function angle(a, b, c) {
-  // angle at b
-  const ab = { x: a.x - b.x, y: a.y - b.y }
-  const cb = { x: c.x - b.x, y: c.y - b.y }
-  const dot = ab.x * cb.x + ab.y * cb.y
-  const mag = Math.hypot(ab.x, ab.y) * Math.hypot(cb.x, cb.y)
-  if (!mag) return 0
-  const cos = clamp(dot / mag, -1, 1)
-  return Math.acos(cos) * 180 / Math.PI
-}
+  // subsample boundary points for speed
+  const pts = subsample(bestPts, 1500)
+  const hull = convexHull(pts)
+  if (hull.length < 4) return null
+  const quad = simplifyToQuad(hull)
+  if (!quad) return null
 
-function isConvex(pts) {
-  let sign = 0
-  for (let i = 0; i < pts.length; i++) {
-    const a = pts[i], b = pts[(i+1)%pts.length], c = pts[(i+2)%pts.length]
-    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-    if (cross === 0) continue
-    const s = cross > 0 ? 1 : -1
-    if (!sign) sign = s
-    else if (s !== sign) return false
-  }
-  return true
+  // sanity: quad area must be reasonable
+  const qa = polygonArea(quad)
+  if (qa < imgArea * 0.05 || qa > imgArea * 0.99) return null
+  return quad
 }
 
 function subsample(pts, max) {
@@ -417,27 +297,27 @@ function perpendicularDistance(p, a, b) {
 }
 
 function simplifyToQuad(hull) {
-  let eps = 0.008 * perimeter(hull)
+  // Ramer-Douglas-Peucker until we get <= 4 points, then pick best 4
+  let eps = 2
   let simplified = rdpClosed(hull, eps)
   let guard = 0
-  while (simplified.length > 4 && guard < 80) {
-    eps *= 1.35
+  while (simplified.length > 4 && guard < 60) {
+    eps *= 1.5
     simplified = rdpClosed(hull, eps)
     guard++
   }
   if (simplified.length === 4) return simplified
-  if (simplified.length < 4) return extremeQuad(hull)
+  if (simplified.length < 4) {
+    // fallback: pick 4 extreme points
+    return extremeQuad(hull)
+  }
+  // more than 4: pick 4 points that maximize area
   return pickBestQuad(simplified)
-}
-
-function perimeter(pts) {
-  let p = 0
-  for (let i = 0; i < pts.length; i++) p += dist(pts[i], pts[(i+1)%pts.length])
-  return p
 }
 
 function rdpClosed(points, eps) {
   if (points.length <= 4) return points.slice()
+  // find farthest pair to split
   let maxD = 0, idx = 0
   for (let i = 1; i < points.length; i++) {
     const d = dist(points[0], points[i])
@@ -466,6 +346,7 @@ function rdpOpen(points, eps) {
 
 function extremeQuad(hull) {
   if (hull.length < 4) return null
+  // pick points with min sum, max sum, min diff, max diff
   let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity
   let tl, br, tr, bl
   for (const p of hull) {
@@ -477,6 +358,7 @@ function extremeQuad(hull) {
     if (d > maxDiff) { maxDiff = d; bl = p }
   }
   const pts = [tl, tr, br, bl]
+  // ensure unique
   const uniq = []
   for (const p of pts) {
     if (!uniq.some(q => q.x === p.x && q.y === p.y)) uniq.push(p)
@@ -485,27 +367,29 @@ function extremeQuad(hull) {
 }
 
 function pickBestQuad(points) {
+  // if small number of points, try combinations; else reduce
   let pts = points
-  if (pts.length > 10) {
+  if (pts.length > 8) {
+    // keep 8 most distant from centroid
     const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length
     const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length
-    pts = pts.slice().sort((a, b) => dist(b, { x: cx, y: cy }) - dist(a, { x: cx, y: cy })).slice(0, 10)
+    pts = pts.slice().sort((a, b) => dist(b, { x: cx, y: cy }) - dist(a, { x: cx, y: cy })).slice(0, 8)
     pts = convexHull(pts)
   }
   if (pts.length === 4) return pts
   if (pts.length < 4) return extremeQuad(points)
   let best = null, bestArea = 0
   const n = pts.length
+  // brute force combinations C(n,4) (n <= 8 => 70)
   for (let i = 0; i < n; i++)
     for (let j = i + 1; j < n; j++)
       for (let k = j + 1; k < n; k++)
         for (let l = k + 1; l < n; l++) {
-          const quad = orderPoints([pts[i], pts[j], pts[k], pts[l]])
-          if (!isConvex(quad)) continue
+          const quad = [pts[i], pts[j], pts[k], pts[l]]
           const a = polygonArea(quad)
           if (a > bestArea) { bestArea = a; best = quad }
         }
-  return best || extremeQuad(points)
+  return best ? orderPoints(best) : extremeQuad(points)
 }
 
 function orderPoints(pts) {
@@ -518,60 +402,9 @@ function orderPoints(pts) {
   return [tl, tr, br, bl]
 }
 
-function alignQuadToTarget(ordered, targetRatio) {
-  const [tl, tr, br, bl] = ordered
-  const w = (dist(tl, tr) + dist(bl, br)) / 2
-  const h = (dist(tl, bl) + dist(tr, br)) / 2
-  const quadIsLandscape = w >= h
-  const targetIsLandscape = targetRatio >= 1
-  if (quadIsLandscape === targetIsLandscape) return [tl, tr, br, bl]
-  return [tr, br, bl, tl]
-}
-
-function computeOutputSize(ordered, targetRatio) {
-  const [tl, tr, br, bl] = ordered
-  const widthA = dist(br, bl)
-  const widthB = dist(tr, tl)
-  const maxW = Math.max(widthA, widthB)
-  const heightA = dist(tr, br)
-  const heightB = dist(tl, bl)
-  const maxH = Math.max(heightA, heightB)
-  const targetIsLandscape = targetRatio >= 1
-
-  let outW, outH
-  if (targetIsLandscape) {
-    outW = Math.round(maxW)
-    outH = Math.round(outW / targetRatio)
-    if (Math.abs(outH - maxH) > Math.abs(outW - maxW) * 0.6) {
-      outH = Math.round(maxH)
-      outW = Math.round(outH * targetRatio)
-    }
-  } else {
-    outH = Math.round(maxH)
-    outW = Math.round(outH * targetRatio)
-    if (Math.abs(outW - maxW) > Math.abs(outH - maxH) * 0.6) {
-      outW = Math.round(maxW)
-      outH = Math.round(outW / targetRatio)
-    }
-  }
-  outW = clamp(Math.round(outW), 360, 2600)
-  outH = clamp(Math.round(outH), 220, 2600)
-  if (targetIsLandscape) outH = Math.max(220, Math.round(outW / targetRatio))
-  else outW = Math.max(220, Math.round(outH * targetRatio))
-  return { w: outW, h: outH }
-}
-
-function insetQuad(quad, w, h, frac) {
-  const cx = quad.reduce((s,p)=>s+p.x,0)/4
-  const cy = quad.reduce((s,p)=>s+p.y,0)/4
-  return quad.map(p => ({
-    x: clamp(p.x + (cx - p.x) * frac, 0, w - 1),
-    y: clamp(p.y + (cy - p.y) * frac, 0, h - 1),
-  }))
-}
-
 function solveHomography(src, dst) {
-  // src -> dst
+  // src, dst: arrays of 4 {x,y}, map src -> dst
+  // solve Ah = b for 8 unknowns
   const A = []
   const B = []
   for (let i = 0; i < 4; i++) {
@@ -586,6 +419,7 @@ function solveHomography(src, dst) {
 }
 
 function solve8(A, b) {
+  // Gaussian elimination with partial pivoting
   const n = 8
   const M = A.map((row, i) => row.concat([b[i]]))
   for (let col = 0; col < n; col++) {
@@ -605,17 +439,34 @@ function solve8(A, b) {
   return M.map(row => row[n])
 }
 
+function invert3(m) {
+  // m is 9 elements row-major
+  const [a,b,c,d,e,f,g,h,i] = m
+  const A = e*i - f*h, B = -(d*i - f*g), C = d*h - e*g
+  const D = -(b*i - c*h), E = a*i - c*g, F = -(a*h - b*g)
+  const G = b*f - c*e, H = -(a*f - c*d), I = a*e - b*d
+  const det = a*A + b*B + c*C
+  if (Math.abs(det) < 1e-12) return null
+  const invDet = 1 / det
+  return [A*invDet, D*invDet, G*invDet, B*invDet, E*invDet, H*invDet, C*invDet, F*invDet, I*invDet]
+}
+
 function warpPerspective(src, sw, sh, quad, outW, outH) {
+  // quad is [tl,tr,br,bl] in source coords
   const dst = [{x:0,y:0},{x:outW,y:0},{x:outW,y:outH},{x:0,y:outH}]
-  const H = solveHomography(dst, quad) // dst -> src
-  if (!H) return cropRect(src, sw, sh, quad, outW, outH)
+  const H = solveHomography(dst, quad) // maps dst -> src
+  if (!H) {
+    // fallback: just crop bounding rect
+    return cropRect(src, sw, sh, quad, outW, outH)
+  }
   const out = new Uint8ClampedArray(outW * outH * 4)
   for (let y = 0; y < outH; y++) {
     for (let x = 0; x < outW; x++) {
       const den = H[6]*x + H[7]*y + H[8]
       const sx = (H[0]*x + H[1]*y + H[2]) / den
       const sy = (H[3]*x + H[4]*y + H[5]) / den
-      bilinear(src, sw, sh, sx, sy, out, (y * outW + x) * 4)
+      const di = (y * outW + x) * 4
+      bilinear(src, sw, sh, sx, sy, out, di)
     }
   }
   return out
@@ -658,10 +509,24 @@ function cropRect(src, sw, sh, quad, outW, outH) {
   return out
 }
 
+function insetQuad(quad, w, h, frac) {
+  // Move each corner slightly toward centroid to trim edge/background.
+  const cx = quad.reduce((s,p)=>s+p.x,0)/4
+  const cy = quad.reduce((s,p)=>s+p.y,0)/4
+  return quad.map(p => ({
+    x: clamp(p.x + (cx - p.x) * frac, 0, w - 1),
+    y: clamp(p.y + (cy - p.y) * frac, 0, h - 1),
+  }))
+}
+
 function enhance(rgba, w, h) {
+  // Mild contrast + white-balance stretch to make ID readable without heavy distortion.
   const n = w * h
+  // sample histogram per channel
   const histR = new Uint32Array(256), histG = new Uint32Array(256), histB = new Uint32Array(256)
-  for (let i = 0, p = 0; i < n; i++, p += 4) { histR[rgba[p]]++; histG[rgba[p+1]]++; histB[rgba[p+2]]++ }
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    histR[rgba[p]]++; histG[rgba[p+1]]++; histB[rgba[p+2]]++
+  }
   const clip = Math.floor(n * 0.01)
   const loHi = (hist) => {
     let cum = 0, lo = 0, hi = 255
@@ -674,8 +539,9 @@ function enhance(rgba, w, h) {
   const [rLo,rHi] = loHi(histR), [gLo,gHi] = loHi(histG), [bLo,bHi] = loHi(histB)
   const mapCh = (v, lo, hi) => {
     const t = (v - lo) * 255 / (hi - lo)
+    // slight contrast S-curve
     const n = clamp(t, 0, 255) / 255
-    const s = n + (n - 0.5) * 0.15
+    const s = n + (n - 0.5) * 0.18
     return clamp(Math.round(clamp(s,0,1) * 255), 0, 255)
   }
   const out = new Uint8ClampedArray(rgba.length)
