@@ -184,13 +184,45 @@ export default function App() {
     }
   }
 
-  const updateAdjustments = async (id, side, patch) => {
-    const it = items.find(x => x.id === id)
-    if (!it || !it[side]?.processedBase) return
-    const nextAdj = { ...(it[side].adjustments || DEFAULT_ADJUSTMENTS), ...patch }
-    updateSide(id, side, { adjustments: nextAdj })
-    const out = await applyAdjustments(it[side].processedBase, nextAdj)
-    updateSide(id, side, { processed: out.dataUrl, width: out.width, height: out.height, adjustments: nextAdj })
+  const adjustTimers = useRef({})
+
+  const updateAdjustments = (id, side, patch) => {
+    setItems(prev => prev.map(it => {
+      if (it.id !== id) return it
+      const cur = it[side] || {}
+      const nextAdj = { ...(cur.adjustments || DEFAULT_ADJUSTMENTS), ...patch }
+      return { ...it, [side]: { ...cur, adjustments: nextAdj } }
+    }))
+
+    const key = `${id}:${side}`
+    clearTimeout(adjustTimers.current[key])
+    adjustTimers.current[key] = setTimeout(async () => {
+      // read latest state via functional access pattern by storing ref
+      let base = null
+      let adj = null
+      setItems(prev => {
+        const it = prev.find(x => x.id === id)
+        if (it && it[side]) {
+          base = it[side].processedBase || it[side].processed || it[side].src
+          adj = it[side].adjustments || DEFAULT_ADJUSTMENTS
+        }
+        return prev
+      })
+      if (!base || !adj) return
+      try {
+        const out = await applyAdjustments(base, adj)
+        setItems(prev => prev.map(it => {
+          if (it.id !== id) return it
+          // only apply if adjustments still match
+          const curAdj = it[side]?.adjustments || DEFAULT_ADJUSTMENTS
+          const same = curAdj.brightness === adj.brightness && curAdj.contrast === adj.contrast && curAdj.saturate === adj.saturate && curAdj.sharpness === adj.sharpness
+          if (!same) return it
+          return { ...it, [side]: { ...it[side], processed: out.dataUrl, width: out.width, height: out.height } }
+        }))
+      } catch (_) {
+        // ignore adjustment failure
+      }
+    }, 120)
   }
 
   const openManualCrop = (id, side) => {
@@ -571,7 +603,7 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
               تعديل يدوي
             </button>
           )}
-          {data.processed && (
+          {(data.processed || data.processedBase) && (
             <>
               <button onClick={() => setShowAdj(v => !v)} className="px-1.5 py-0.5 text-[10px] rounded border border-slate-200 text-slate-600 hover:bg-slate-50" title="تحسين الصورة">تحسين</button>
               <button onClick={() => onRotate(item.id, side)} className="p-1 text-slate-500 hover:text-slate-800" title="تدوير">
@@ -615,7 +647,7 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
         {data.error && <span className="text-[10px] text-rose-600 inline-flex items-center gap-1"><AlertCircle size={11} /> {data.error}</span>}
       </div>
 
-      {showAdj && data.processedBase && (
+      {showAdj && (data.processedBase || data.processed) && (
         <div className="mt-2 p-2 rounded border border-slate-200 bg-slate-50 space-y-1.5 text-[10px] text-slate-600">
           <label className="flex items-center gap-2">سطوع
             <input type="range" min="60" max="160" value={adj.brightness} onChange={(e)=>onAdjust(item.id, side, { brightness: Number(e.target.value) })} className="flex-1" />
