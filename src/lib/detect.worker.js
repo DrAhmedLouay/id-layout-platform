@@ -74,7 +74,7 @@ function detectAndWarp(srcBuf, w, h, targetRatio) {
 
   const out = warpPerspective(src, w, h, srcQuad, outW, outH)
   const enhanced = enhance(out, outW, outH)
-  return { buffer: enhanced.buffer, width: outW, height: outH, detected: true }
+  return { buffer: enhanced.buffer, width: outW, height: outH, detected: true, quad: srcQuad }
 }
 
 function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y) }

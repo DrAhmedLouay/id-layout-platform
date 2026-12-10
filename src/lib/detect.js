@@ -6,12 +6,12 @@ function getWorker() {
   if (worker) return worker
   worker = new Worker(new URL('./detect.worker.js', import.meta.url), { type: 'module' })
   worker.onmessage = (e) => {
-    const { id, ok, error, buffer, width, height, detected } = e.data
+    const { id, ok, error, buffer, width, height, detected, quad } = e.data
     const p = pending.get(id)
     if (!p) return
     pending.delete(id)
     if (!ok) p.reject(new Error(error || 'فشل الاستخراج'))
-    else p.resolve({ buffer, width, height, detected })
+    else p.resolve({ buffer, width, height, detected, quad })
   }
   worker.onerror = (err) => {
     // reject all pending

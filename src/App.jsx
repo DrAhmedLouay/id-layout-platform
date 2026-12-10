@@ -3,7 +3,9 @@ import {
   Upload, Download, Trash2, RotateCw, ScanLine, Plus, Printer,
   CreditCard, Settings2, ImagePlus, Loader2, CheckCircle2, AlertCircle
 } from 'lucide-react'
-import { detectAndWarp, readFileAsDataUrl, rotateDataUrl } from './lib/image'
+import { detectAndWarp, readFileAsDataUrl, rotateDataUrl, loadImage } from './lib/image'
+import { warpPerspectiveFromImageData } from './lib/warp'
+import ManualQuadCropper from './components/ManualQuadCropper.jsx'
 import { A4, PRESETS, computeLayout, defaultSettings, getCardSizeMm } from './lib/layout'
 import { exportPdf } from './lib/exportPdf'
 
@@ -28,6 +30,7 @@ export default function App() {
   const [settings, setSettings] = useState(defaultSettings())
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(null)
+  const [manual, setManual] = useState(null) // {itemId, side, src, quad}
 
   const layout = useMemo(() => computeLayout(items, settings), [items, settings])
   const cardSize = useMemo(() => getCardSizeMm(settings), [settings])
@@ -51,11 +54,11 @@ export default function App() {
   const handleFile = async (itemId, side, file) => {
     if (!file) return
     const src = await readFileAsDataUrl(file)
-    updateSide(itemId, side, { src, processed: null, name: file.name, detected: false, processing: true, error: null })
+    updateSide(itemId, side, { src, processed: null, name: file.name, detected: false, processing: true, error: null, quad: null })
     try {
       const targetRatio = cardSize.w / cardSize.h
       const res = await detectAndWarp(src, { maxSide: 1800, targetRatio })
-      updateSide(itemId, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false })
+      updateSide(itemId, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, quad: res.quad || null })
     } catch (e) {
       updateSide(itemId, side, { processed: src, processing: false, error: 'فشلت المعالجة التلقائية، تم استخدام الصورة الأصلية.' })
     }
@@ -86,7 +89,7 @@ export default function App() {
         const src = await readFileAsDataUrl(file)
         updateSide(itemId, side, { src, name: file.name, processing: true, error: null })
         const res = await detectAndWarp(src, { maxSide: 1800, targetRatio })
-        updateSide(itemId, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, name: file.name, src })
+        updateSide(itemId, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, name: file.name, src, quad: res.quad || null })
       } catch (e) {
         updateSide(itemId, side, { processing: false, error: 'فشل معالجة الصورة' })
       }
@@ -131,9 +134,50 @@ export default function App() {
     try {
       const targetRatio = cardSize.w / cardSize.h
       const res = await detectAndWarp(it[side].src, { maxSide: 1800, targetRatio })
-      updateSide(id, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false })
+      updateSide(id, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, quad: res.quad || null })
     } catch (e) {
       updateSide(id, side, { processing: false, error: 'فشلت إعادة المعالجة' })
+    }
+  }
+
+  const openManualCrop = (id, side) => {
+    const it = items.find(x => x.id === id)
+    if (!it || !it[side]?.src) return
+    setManual({ itemId: id, side, src: it[side].src, quad: it[side].quad || null })
+  }
+
+  const applyManualCrop = async (points) => {
+    if (!manual) return
+    const { itemId, side, src } = manual
+    setManual(null)
+    updateSide(itemId, side, { processing: true, error: null })
+    try {
+      const img = await loadImage(src)
+      const canvas = document.createElement('canvas')
+      canvas.width = img.naturalWidth
+      canvas.height = img.naturalHeight
+      const ctx = canvas.getContext('2d')
+      ctx.drawImage(img, 0, 0)
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      const targetRatio = cardSize.w / cardSize.h
+      const warped = warpPerspectiveFromImageData(imageData, points, targetRatio)
+      if (!warped) throw new Error('warp failed')
+      const outCanvas = document.createElement('canvas')
+      outCanvas.width = warped.width
+      outCanvas.height = warped.height
+      const outCtx = outCanvas.getContext('2d')
+      outCtx.putImageData(new ImageData(warped.data, warped.width, warped.height), 0, 0)
+      updateSide(itemId, side, {
+        processed: outCanvas.toDataURL('image/jpeg', 0.96),
+        width: warped.width,
+        height: warped.height,
+        detected: true,
+        processing: false,
+        quad: points,
+      })
+      showNotice('ok', 'تم قص البطاقة يدوياً')
+    } catch (e) {
+      updateSide(itemId, side, { processing: false, error: 'فشل القص اليدوي' })
     }
   }
 
@@ -160,6 +204,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-800">
+      {manual && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="max-w-5xl w-full">
+            <ManualQuadCropper
+              imageSrc={manual.src}
+              initialQuad={manual.quad}
+              onConfirm={applyManualCrop}
+              onCancel={() => setManual(null)}
+            />
+          </div>
+        </div>
+      )}
       {/* Header */}
       <header className="no-print bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-[1600px] mx-auto px-4 py-3 flex items-center justify-between gap-4">
@@ -224,6 +280,7 @@ export default function App() {
                   onMove={moveItem}
                   onRotate={rotateSide}
                   onReprocess={reprocessSide}
+                  onManualCrop={openManualCrop}
                   onRename={(id, name) => updateItem(id, { name })}
                 />
               ))}
@@ -318,7 +375,7 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
   )
 }
 
-function ItemCard({ item, index, total, onFile, onRemove, onMove, onRotate, onReprocess, onRename }) {
+function ItemCard({ item, index, total, onFile, onRemove, onMove, onRotate, onReprocess, onManualCrop, onRename }) {
   return (
     <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
       <div className="flex items-center justify-between gap-2 mb-2">
@@ -336,14 +393,14 @@ function ItemCard({ item, index, total, onFile, onRemove, onMove, onRotate, onRe
         </div>
       </div>
       <div className="grid grid-cols-2 gap-2">
-        <SideSlot label="الوجه الأمامي" side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} />
-        <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} />
+        <SideSlot label="الوجه الأمامي" side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
+        <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
       </div>
     </div>
   )
 }
 
-function SideSlot({ label, side, item, onFile, onRotate, onReprocess }) {
+function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCrop }) {
   const data = item[side]
   const inputRef = useRef(null)
   return (
@@ -351,6 +408,11 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess }) {
       <div className="flex items-center justify-between mb-1">
         <span className="text-[11px] text-slate-500">{label}</span>
         <div className="flex items-center gap-1">
+          {data.src && (
+            <button onClick={() => onManualCrop(item.id, side)} className="px-1.5 py-0.5 text-[10px] rounded border border-cyan-200 text-cyan-700 hover:bg-cyan-50" title="تحديد الزوايا يدوياً">
+              زوايا
+            </button>
+          )}
           {data.processed && (
             <>
               <button onClick={() => onRotate(item.id, side)} className="p-1 text-slate-500 hover:text-slate-800" title="تدوير">

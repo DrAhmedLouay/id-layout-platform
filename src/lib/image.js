@@ -40,11 +40,19 @@ export async function detectAndWarp(src, options = {}) {
     const outCtx = outCanvas.getContext('2d')
     const outImg = new ImageData(new Uint8ClampedArray(res.buffer), res.width, res.height)
     outCtx.putImageData(outImg, 0, 0)
+    // worker quad is in working resized space (w,h) -> map to original image coords
+    let quadOrig = null
+    if (res.quad && Array.isArray(res.quad)) {
+      quadOrig = res.quad.map(p => ({ x: p.x / scale, y: p.y / scale }))
+    }
     return {
       dataUrl: outCanvas.toDataURL('image/jpeg', 0.96),
       width: res.width,
       height: res.height,
       detected: res.detected,
+      quad: quadOrig,
+      workWidth: img.width,
+      workHeight: img.height,
     }
   } catch (e) {
     // fallback: original resized
