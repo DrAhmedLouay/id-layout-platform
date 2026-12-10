@@ -265,12 +265,30 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
     <div className="bg-white rounded-xl border border-slate-200 p-4">
       <h2 className="font-semibold text-slate-800 flex items-center gap-2 mb-3"><Settings2 size={18} /> الإعدادات</h2>
       <div className="grid grid-cols-2 gap-3 text-sm">
-        <label className="col-span-2">
-          <span className="block text-slate-600 mb-1">نوع الوثيقة</span>
-          <select value={settings.preset} onChange={(e) => applyPreset(e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
-            {Object.entries(PRESETS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
-          </select>
-        </label>
+        <div className="col-span-2">
+          <span className="block text-slate-600 mb-2">نوع الوثيقة</span>
+          <div className="grid grid-cols-2 gap-2">
+            {Object.entries(PRESETS).filter(([k]) => k !== 'custom').map(([k, v]) => {
+              const active = settings.preset === k
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => applyPreset(k)}
+                  className={`flex items-center gap-2 p-2 rounded-lg border text-right transition ${active ? 'border-emerald-500 bg-emerald-50 ring-1 ring-emerald-500' : 'border-slate-200 hover:border-slate-300 bg-white'}`}
+                >
+                  {v.icon ? (
+                    <img src={v.icon} alt="" className="w-14 h-9 object-cover rounded border border-slate-200 bg-slate-100 shrink-0" />
+                  ) : (
+                    <div className="w-14 h-9 rounded border border-slate-200 bg-slate-100 flex items-center justify-center text-[10px] text-slate-500 shrink-0">{k === 'passport' ? 'جواز' : 'ID'}</div>
+                  )}
+                  <span className="text-xs text-slate-700 leading-4">{v.label}</span>
+                </button>
+              )
+            })}
+          </div>
+          <button type="button" onClick={() => applyPreset('custom')} className={`mt-2 text-xs px-2 py-1 rounded border ${settings.preset === 'custom' ? 'border-emerald-500 text-emerald-700 bg-emerald-50' : 'border-slate-200 text-slate-600'}`}>مخصص</button>
+        </div>
         <label>
           <span className="block text-slate-600 mb-1">العرض (مم)</span>
           <input type="number" step="0.1" value={settings.cardWidthMm} onChange={(e) => set('cardWidthMm', e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2" />

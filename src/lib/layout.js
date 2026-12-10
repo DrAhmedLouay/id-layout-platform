@@ -1,6 +1,7 @@
 export const A4 = { widthMm: 210, heightMm: 297 }
 
 export const PRESETS = {
+  national_id: { label: 'البطاقة الوطنية الموحدة (العراق)', widthMm: 85.6, heightMm: 54, icon: '/iraq-id-card.png' },
   id_card: { label: 'هوية (بطاقة)', widthMm: 85.6, heightMm: 54 },
   passport: { label: 'جواز سفر', widthMm: 125, heightMm: 88 },
   custom: { label: 'مخصص', widthMm: 85.6, heightMm: 54 },
@@ -8,7 +9,7 @@ export const PRESETS = {
 
 export function defaultSettings() {
   return {
-    preset: 'id_card',
+    preset: 'national_id',
     cardWidthMm: 85.6,
     cardHeightMm: 54,
     marginMm: 10,
