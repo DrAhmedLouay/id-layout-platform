@@ -1,0 +1,12 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { font-family: 'IBM Plex Sans Arabic', system-ui, sans-serif; }
+
+@media print {
+  .no-print { display: none !important; }
+  .print-area { box-shadow: none !important; margin: 0 !important; }
+  body { background: white; }
+  @page { size: A4 portrait; margin: 0; }
+}
