@@ -46,7 +46,7 @@ const mmToPt = (mm) => (mm / 25.4) * 72
 
 export async function exportPdf(items, settings) {
   const layout = computeLayout(items, settings)
-  const { cardW, cardH, margin, gap } = layout
+  const { cardW, cardH, margin, gap, sides } = layout
   const pdfDoc = await PDFDocument.create()
   const pageW = mmToPt(A4.widthMm)
   const pageH = mmToPt(A4.heightMm)
@@ -69,25 +69,24 @@ export async function exportPdf(items, settings) {
       const item = pageItems[i]
       const y = yTop - mmToPt(cardH)
       const xFront = mmToPt(margin)
-      const xBack = mmToPt(margin) + mmToPt(cardW) + mmToPt(gap)
-
       const frontImg = await getEmbedded(item.front?.processed)
-      const backImg = await getEmbedded(item.back?.processed)
 
       if (frontImg) {
         page.drawImage(frontImg, { x: xFront, y, width: mmToPt(cardW), height: mmToPt(cardH) })
       } else {
         drawPlaceholder(page, xFront, y, cardW, cardH)
       }
-      if (backImg) {
-        page.drawImage(backImg, { x: xBack, y, width: mmToPt(cardW), height: mmToPt(cardH) })
-      } else {
-        drawPlaceholder(page, xBack, y, cardW, cardH)
-      }
+      if (settings.showCutMarks) drawCutRect(page, xFront, y, cardW, cardH)
 
-      if (settings.showCutMarks) {
-        drawCutRect(page, xFront, y, cardW, cardH)
-        drawCutRect(page, xBack, y, cardW, cardH)
+      if (sides === 2) {
+        const xBack = mmToPt(margin) + mmToPt(cardW) + mmToPt(gap)
+        const backImg = await getEmbedded(item.back?.processed)
+        if (backImg) {
+          page.drawImage(backImg, { x: xBack, y, width: mmToPt(cardW), height: mmToPt(cardH) })
+        } else {
+          drawPlaceholder(page, xBack, y, cardW, cardH)
+        }
+        if (settings.showCutMarks) drawCutRect(page, xBack, y, cardW, cardH)
       }
 
       yTop = y - mmToPt(gap)

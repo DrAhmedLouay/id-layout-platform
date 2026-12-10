@@ -1,10 +1,12 @@
 export const A4 = { widthMm: 210, heightMm: 297 }
 
 export const PRESETS = {
-  national_id: { label: 'البطاقة الوطنية الموحدة (العراق)', widthMm: 85.6, heightMm: 54, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
-  residence_card: { label: 'بطاقة سكن', widthMm: 85.6, heightMm: 54, icon: `${import.meta.env.BASE_URL}iraq-residence.jpg` },
-  passport: { label: 'جواز السفر العراقي', widthMm: 176, heightMm: 250, icon: `${import.meta.env.BASE_URL}iraq-passport.png` },
-  custom: { label: 'مخصص', widthMm: 85.6, heightMm: 54 },
+  national_id: { label: 'البطاقة الوطنية الموحدة (العراق)', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
+  engineers_union_id: { label: 'هوية نقابة المهندسين العراقية', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
+  badge_id: { label: 'باج او هوية تعريفية', widthMm: 54, heightMm: 85.6, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
+  residence_card: { label: 'بطاقة سكن', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-residence.jpg` },
+  passport: { label: 'جواز السفر العراقي', widthMm: 176, heightMm: 250, sides: 1, icon: `${import.meta.env.BASE_URL}iraq-passport.png` },
+  custom: { label: 'مخصص', widthMm: 85.6, heightMm: 54, sides: 2 },
 }
 
 export function defaultSettings() {
@@ -31,26 +33,33 @@ export function getCardSizeMm(settings) {
   return { w: p.widthMm, h: p.heightMm }
 }
 
+export function getSides(settings) {
+  if (settings.preset === 'custom') return settings.sides === 1 ? 1 : 2
+  const p = PRESETS[settings.preset]
+  return p && p.sides === 1 ? 1 : 2
+}
+
 export function computeLayout(items, settings) {
   const base = getCardSizeMm(settings)
   const margin = Number(settings.marginMm) || 0
   const gap = Number(settings.gapMm) || 0
   const usableW = A4.widthMm - margin * 2
   const usableH = A4.heightMm - margin * 2
+  const sides = getSides(settings)
 
-  // auto-fit: scale down so a front+back pair fits on A4
   let cardW = base.w
   let cardH = base.h
-  const scale = Math.min(1, (usableW - gap) / (base.w * 2), usableH / base.h)
+  const totalW = sides === 2 ? (base.w * 2 + gap) : base.w
+  const scale = Math.min(1, usableW / totalW, usableH / base.h)
   if (scale < 1) {
-    cardW = +((base.w * scale)).toFixed(2)
-    cardH = +((base.h * scale)).toFixed(2)
+    cardW = +(base.w * scale).toFixed(2)
+    cardH = +(base.h * scale).toFixed(2)
   }
-  const pairW = cardW * 2 + gap
-  const pairH = cardH
+  const blockW = sides === 2 ? (cardW * 2 + gap) : cardW
+  const blockH = cardH
 
-  const cols = Math.max(1, Math.floor((usableW + gap) / (pairW + gap)))
-  const rows = Math.max(1, Math.floor((usableH + gap) / (pairH + gap)))
+  const cols = Math.max(1, Math.floor((usableW + gap) / (blockW + gap)))
+  const rows = Math.max(1, Math.floor((usableH + gap) / (blockH + gap)))
   const perPage = cols * rows
 
   const pages = []
@@ -59,5 +68,5 @@ export function computeLayout(items, settings) {
   }
   if (pages.length === 0) pages.push([])
 
-  return { pages, cols, rows, perPage, cardW, cardH, margin, gap, pairW, pairH }
+  return { pages, cols, rows, perPage, cardW, cardH, margin, gap, pairW: blockW, pairH: blockH, sides }
 }

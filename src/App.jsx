@@ -34,6 +34,7 @@ export default function App() {
 
   const layout = useMemo(() => computeLayout(items, settings), [items, settings])
   const cardSize = useMemo(() => getCardSizeMm(settings), [settings])
+  const sides = layout.sides || 2
 
   const showNotice = (type, text) => {
     setNotice({ type, text })
@@ -71,7 +72,8 @@ export default function App() {
     const isPlaceholderOnly = items.length === 1 && !items[0].front.src && !items[0].back.src
     const baseCount = isPlaceholderOnly ? 0 : items.length
     const created = []
-    for (let i = 0; i < files.length; i += 2) {
+    const step = sides === 1 ? 1 : 2
+    for (let i = 0; i < files.length; i += step) {
       created.push(newItem(`وثيقة ${baseCount + created.length + 1}`))
     }
     setItems(prev => {
@@ -81,8 +83,8 @@ export default function App() {
 
     const targetRatio = cardSize.w / cardSize.h
     for (let i = 0; i < files.length; i++) {
-      const pairIdx = Math.floor(i / 2)
-      const side = i % 2 === 0 ? 'front' : 'back'
+      const pairIdx = Math.floor(i / step)
+      const side = sides === 1 ? 'front' : (i % 2 === 0 ? 'front' : 'back')
       const itemId = created[pairIdx].id
       const file = files[i]
       try {
@@ -266,7 +268,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <p className="text-xs text-slate-500 mb-3">اختر صورتين لكل وثيقة (أمامي ثم خلفي). يمكنك أيضاً اختيار عدة صور دفعة واحدة وسيتم توزيعها تلقائياً.</p>
+            <p className="text-xs text-slate-500 mb-3">{sides === 1 ? 'اختر صورة واحدة لكل وثيقة (وجه واحد). يمكنك اختيار عدة صور دفعة واحدة.' : 'اختر صورتين لكل وثيقة (أمامي ثم خلفي). يمكنك أيضاً اختيار عدة صور دفعة واحدة وسيتم توزيعها تلقائياً.'}</p>
 
             <div className="space-y-3 max-h-[60vh] overflow-auto pr-1">
               {items.map((item, idx) => (
@@ -275,6 +277,7 @@ export default function App() {
                   item={item}
                   index={idx}
                   total={items.length}
+                  sides={sides}
                   onFile={handleFile}
                   onRemove={removeItem}
                   onMove={moveItem}
@@ -292,7 +295,7 @@ export default function App() {
         <div className="space-y-4">
           <div className="no-print flex items-center justify-between">
             <div className="text-sm text-slate-600">
-              معاينة A4 — {layout.pages.length} صفحة • {items.length} وثيقة • كل صف = أمامي + خلفي
+              معاينة A4 — {layout.pages.length} صفحة • {items.length} وثيقة • {sides === 1 ? 'وجه واحد لكل وثيقة' : 'كل صف = أمامي + خلفي'}
             </div>
             <div className="text-xs text-slate-500">
               المقاس: {cardSize.w} × {cardSize.h} مم
@@ -375,7 +378,7 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
   )
 }
 
-function ItemCard({ item, index, total, onFile, onRemove, onMove, onRotate, onReprocess, onManualCrop, onRename }) {
+function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onRotate, onReprocess, onManualCrop, onRename }) {
   return (
     <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
       <div className="flex items-center justify-between gap-2 mb-2">
@@ -392,9 +395,9 @@ function ItemCard({ item, index, total, onFile, onRemove, onMove, onRotate, onRe
           </button>
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-2">
-        <SideSlot label="الوجه الأمامي" side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
-        <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
+      <div className={sides === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
+        <SideSlot label={sides === 1 ? "صورة الوثيقة" : "الوجه الأمامي"} side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
+        {sides === 2 && <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />}
       </div>
     </div>
   )
@@ -468,8 +471,7 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
 }
 
 function A4Page({ pageIndex, items, layout, settings }) {
-  const { cardW, cardH, margin, gap } = layout
-  // Render at a comfortable on-screen scale: 1mm = 3.78px (96dpi) scaled down a bit for screen
+  const { cardW, cardH, margin, gap, sides } = layout
   const mm = (v) => `${v}mm`
 
   return (
@@ -488,8 +490,8 @@ function A4Page({ pageIndex, items, layout, settings }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: mm(gap) }}>
           {items.map((item) => (
             <div key={item.id} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start' }}>
-              <CardSlot img={item.front?.processed} w={cardW} h={cardH} label={settings.showLabels ? `${item.name} - أمامي` : null} showCut={settings.showCutMarks} />
-              <CardSlot img={item.back?.processed} w={cardW} h={cardH} label={settings.showLabels ? `${item.name} - خلفي` : null} showCut={settings.showCutMarks} />
+              <CardSlot img={item.front?.processed} w={cardW} h={cardH} label={settings.showLabels ? (sides === 1 ? item.name : `${item.name} - أمامي`) : null} showCut={settings.showCutMarks} />
+              {sides === 2 && <CardSlot img={item.back?.processed} w={cardW} h={cardH} label={settings.showLabels ? `${item.name} - خلفي` : null} showCut={settings.showCutMarks} />}
             </div>
           ))}
           {items.length === 0 && (
