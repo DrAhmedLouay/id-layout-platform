@@ -19,7 +19,7 @@ export function loadImage(src) {
 }
 
 export async function detectAndWarp(src, options = {}) {
-  const { maxSide = 1600, targetRatio = 85.6 / 54 } = options
+  const { maxSide = 2000, targetRatio = 85.6 / 54 } = options
   const img = await loadImage(src)
   const scale = Math.min(1, maxSide / Math.max(img.width, img.height))
   const w = Math.round(img.width * scale)
@@ -41,14 +41,14 @@ export async function detectAndWarp(src, options = {}) {
     const outImg = new ImageData(new Uint8ClampedArray(res.buffer), res.width, res.height)
     outCtx.putImageData(outImg, 0, 0)
     return {
-      dataUrl: outCanvas.toDataURL('image/jpeg', 0.95),
+      dataUrl: outCanvas.toDataURL('image/jpeg', 0.96),
       width: res.width,
       height: res.height,
       detected: res.detected,
     }
   } catch (e) {
     // fallback: original resized
-    return { dataUrl: canvas.toDataURL('image/jpeg', 0.95), width: w, height: h, detected: false, error: e?.message }
+    return { dataUrl: canvas.toDataURL('image/jpeg', 0.96), width: w, height: h, detected: false, error: e?.message }
   }
 }
 

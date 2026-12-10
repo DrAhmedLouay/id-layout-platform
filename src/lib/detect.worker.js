@@ -1,555 +1,385 @@
-/* Web worker: detect document quad and perspective-warp. Pure JS, no deps. */
+/* Classic worker: detect document quad and perspective-warp using OpenCV.js. */
+let cvReady = null;
 
-self.onmessage = (e) => {
-  const { id, src, width, height, targetRatio } = e.data
+async function loadCv() {
+  if (self.cv && self.cv.Mat) return self.cv;
+  if (cvReady) return cvReady;
+  cvReady = (async () => {
+    if (!self.cv || !self.cv.Mat) {
+      const resp = await fetch('https://docs.opencv.org/4.13.0/opencv.js');
+      if (!resp.ok) throw new Error('فشل تحميل OpenCV');
+      const code = await resp.text();
+      // opencv.js expects a global scope; in module workers `self` is the global.
+      (new Function(code)).call(self);
+    }
+    const cv = self.cv;
+    if (!cv) throw new Error('OpenCV غير متاح');
+    if (cv.Mat) return cv;
+    await new Promise((resolve, reject) => {
+      const prev = cv.onRuntimeInitialized;
+      cv.onRuntimeInitialized = () => { if (typeof prev === 'function') prev(); resolve(); };
+      let n = 0;
+      const t = setInterval(() => {
+        if (self.cv && self.cv.Mat) { clearInterval(t); resolve(); }
+        if (++n > 300) { clearInterval(t); reject(new Error('OpenCV init timeout')); }
+      }, 100);
+    });
+    return self.cv;
+  })().catch((e) => { cvReady = null; throw e; });
+  return cvReady;
+}
+
+self.onmessage = async (e) => {
+  const { id, src, width, height, targetRatio } = e.data;
   try {
-    const result = detectAndWarp(src, width, height, targetRatio || 85.6 / 54)
-    self.postMessage({ id, ok: true, ...result })
+    const cv = await loadCv();
+    const result = detectAndWarp(cv, src, width, height, targetRatio || 85.6 / 54);
+    // transfer buffer back
+    self.postMessage({ id, ok: true, ...result }, [result.buffer]);
   } catch (err) {
-    self.postMessage({ id, ok: false, error: String(err && err.message || err) })
+    // Fallback: simple JS detection if opencv fails
+    try {
+      const result = detectAndWarpFallback(src, width, height, targetRatio || 85.6 / 54);
+      self.postMessage({ id, ok: true, ...result }, [result.buffer]);
+    } catch (err2) {
+      self.postMessage({ id, ok: false, error: String((err2 && err2.message) || (err && err.message) || err2 || err) });
+    }
   }
-}
+};
 
-function detectAndWarp(srcBuf, w, h, targetRatio) {
-  // srcBuf is a Uint8ClampedArray (RGBA) transferred
-  const src = new Uint8ClampedArray(srcBuf)
-  // downscale for detection
-  const maxDet = 700
-  const scale = Math.min(1, maxDet / Math.max(w, h))
-  const dw = Math.round(w * scale)
-  const dh = Math.round(h * scale)
-  const small = resizeRGBA(src, w, h, dw, dh)
-  const gray = toGray(small, dw, dh)
-  const mask = foregroundMask(gray, dw, dh)
+function detectAndWarp(cv, srcBuf, w, h, targetRatio) {
+  const srcArr = new Uint8ClampedArray(srcBuf);
+  // work on a downscaled copy for detection
+  const maxDet = 1400;
+  const scale = Math.min(1, maxDet / Math.max(w, h));
+  const dw = Math.round(w * scale);
+  const dh = Math.round(h * scale);
 
-  const quad = findQuad(mask, dw, dh)
-  if (!quad) {
-    // no detection: return original
-    return { buffer: src.buffer, width: w, height: h, detected: false }
-  }
+  // build mats
+  let srcMat = new cv.Mat(h, w, cv.CV_8UC4);
+  srcMat.data.set(srcArr);
+  let det = new cv.Mat();
+  if (scale < 1) cv.resize(srcMat, det, new cv.Size(dw, dh), 0, 0, cv.INTER_AREA);
+  else det = srcMat.clone();
 
-  // scale quad back to original coords
-  const sQuad = quad.map(p => ({ x: p.x / scale, y: p.y / scale }))
-  let [tl, tr, br, bl] = orderPoints(sQuad)
-
-  const widthA = dist(br, bl)
-  const widthB = dist(tr, tl)
-  const maxWRaw = Math.max(widthA, widthB)
-  const heightA = dist(tr, br)
-  const heightB = dist(tl, bl)
-  const maxHRaw = Math.max(heightA, heightB)
-
-  if (maxWRaw < 80 || maxHRaw < 50) {
-    return { buffer: src.buffer, width: w, height: h, detected: false }
+  let quad = null;
+  try {
+    quad = findBestQuad(cv, det, dw, dh);
+  } catch (e) {
+    quad = null;
   }
 
-  // Determine orientation and enforce exact target aspect ratio so output is parallel to placeholder.
-  const quadIsLandscape = maxWRaw >= maxHRaw
-  const targetIsLandscape = targetRatio >= 1
-  // If orientations mismatch, rotate the quad mapping by 90deg (swap corners)
-  if (quadIsLandscape !== targetIsLandscape) {
-    // rotate corner assignment: tl,tr,br,bl -> tr,br,bl,tl
-    [tl, tr, br, bl] = [tr, br, bl, tl]
-  }
+  let outW, outH, outMat;
+  let detected = false;
 
-  // compute output size: use longer detected side as base, force exact ratio
-  const baseW = Math.max(maxWRaw, maxHRaw)
-  let outW, outH
-  if (targetIsLandscape) {
-    outW = Math.round(baseW)
-    outH = Math.round(outW / targetRatio)
+  if (quad && quad.length === 4) {
+    // scale quad to original
+    const scaled = quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
+    const ordered = alignQuadToTarget(orderPoints(scaled), targetRatio);
+    const dims = computeOutputSize(ordered, targetRatio);
+    outW = dims.w; outH = dims.h;
+    const inset = Math.max(2, Math.round(Math.min(outW, outH) * 0.012));
+    const srcQuad = insetQuad(ordered, w, h, 0.006);
+
+    const srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      srcQuad[0].x, srcQuad[0].y,
+      srcQuad[1].x, srcQuad[1].y,
+      srcQuad[2].x, srcQuad[2].y,
+      srcQuad[3].x, srcQuad[3].y,
+    ]);
+    const dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      0, 0, outW, 0, outW, outH, 0, outH,
+    ]);
+    const M = cv.getPerspectiveTransform(srcPts, dstPts);
+    outMat = new cv.Mat();
+    cv.warpPerspective(srcMat, outMat, M, new cv.Size(outW, outH), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+    srcPts.delete(); dstPts.delete(); M.delete();
+
+    // light enhance
+    enhanceMat(cv, outMat);
+    // trim tiny border after warp
+    outMat = cropBorder(cv, outMat, inset);
+    outW = outMat.cols; outH = outMat.rows;
+    detected = true;
   } else {
-    outH = Math.round(baseW)
-    outW = Math.round(outH * targetRatio)
+    // No quad found: return resized original (no crop)
+    outMat = srcMat.clone();
+    outW = outMat.cols; outH = outMat.rows;
+    detected = false;
   }
-  outW = clamp(outW, 200, 2200)
-  outH = clamp(outH, 120, 2200)
-  // re-snap exact ratio after clamp
-  if (targetIsLandscape) outH = Math.max(120, Math.round(outW / targetRatio))
-  else outW = Math.max(120, Math.round(outH * targetRatio))
 
-  // small inset to remove background edge bleed
-  const inset = Math.max(1, Math.round(Math.min(outW, outH) * 0.008))
-  const srcQuad = insetQuad([tl, tr, br, bl], w, h, 0.004)
+  // ensure RGBA
+  let rgba = new cv.Mat();
+  if (outMat.channels() === 4) rgba = outMat;
+  else if (outMat.channels() === 3) { cv.cvtColor(outMat, rgba, cv.COLOR_RGB2RGBA); outMat.delete(); }
+  else { cv.cvtColor(outMat, rgba, cv.COLOR_GRAY2RGBA); outMat.delete(); }
 
-  const out = warpPerspective(src, w, h, srcQuad, outW, outH)
-  const enhanced = enhance(out, outW, outH)
-  return { buffer: enhanced.buffer, width: outW, height: outH, detected: true }
+  const outBuf = new Uint8ClampedArray(rgba.data.slice(0));
+  const result = { buffer: outBuf.buffer, width: rgba.cols, height: rgba.rows, detected };
+  rgba.delete();
+  det.delete();
+  srcMat.delete();
+  return result;
 }
 
-function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y) }
+function findBestQuad(cv, mat, w, h) {
+  const imgArea = w * h;
+  let gray = new cv.Mat();
+  cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
 
-function resizeRGBA(src, sw, sh, dw, dh) {
-  const out = new Uint8ClampedArray(dw * dh * 4)
-  const xRatio = sw / dw
-  const yRatio = sh / dh
-  for (let y = 0; y < dh; y++) {
-    const sy = Math.min(sh - 1, Math.floor(y * yRatio))
-    for (let x = 0; x < dw; x++) {
-      const sx = Math.min(sw - 1, Math.floor(x * xRatio))
-      const si = (sy * sw + sx) * 4
-      const di = (y * dw + x) * 4
-      out[di] = src[si]; out[di + 1] = src[si + 1]; out[di + 2] = src[si + 2]; out[di + 3] = 255
-    }
-  }
-  return out
+  // Strategy A: Canny edges
+  let best = null;
+  best = contourQuadStrategy(cv, gray, imgArea, 'canny');
+  if (best) { gray.delete(); return best; }
+
+  // Strategy B: adaptive threshold
+  best = contourQuadStrategy(cv, gray, imgArea, 'adaptive');
+  if (best) { gray.delete(); return best; }
+
+  // Strategy C: Otsu threshold
+  best = contourQuadStrategy(cv, gray, imgArea, 'otsu');
+  if (best) { gray.delete(); return best; }
+
+  // Strategy D: minAreaRect of largest bright/dark blob
+  best = minAreaRectStrategy(cv, gray, imgArea);
+  gray.delete();
+  return best;
 }
 
-function toGray(rgba, w, h) {
-  const g = new Uint8Array(w * h)
-  for (let i = 0, j = 0; i < g.length; i++, j += 4) {
-    g[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8
+function contourQuadStrategy(cv, gray, imgArea, mode) {
+  let blur = new cv.Mat();
+  cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+
+  let bin = new cv.Mat();
+  if (mode === 'canny') {
+    cv.Canny(blur, bin, 40, 120);
+    const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5));
+    cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, k);
+    cv.dilate(bin, bin, k);
+    k.delete();
+  } else if (mode === 'adaptive') {
+    cv.adaptiveThreshold(blur, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 51, 5);
+    // invert if mostly white
+    const mean = cv.mean(bin)[0];
+    if (mean > 127) cv.bitwise_not(bin, bin);
+    const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5));
+    cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, k);
+    k.delete();
+    // edges of regions
+    let edges = new cv.Mat();
+    cv.Canny(bin, edges, 30, 100);
+    bin.delete();
+    bin = edges;
+  } else { // otsu
+    cv.threshold(blur, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+    const mean = cv.mean(bin)[0];
+    if (mean > 127) cv.bitwise_not(bin, bin);
+    const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5));
+    cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, k);
+    k.delete();
+    let edges = new cv.Mat();
+    cv.Canny(bin, edges, 30, 100);
+    bin.delete();
+    bin = edges;
   }
-  return g
-}
+  blur.delete();
 
-function boxBlur(gray, w, h, r) {
-  // simple separable box blur
-  const tmp = new Uint16Array(w * h)
-  const out = new Uint8Array(w * h)
-  const size = r * 2 + 1
-  for (let y = 0; y < h; y++) {
-    let sum = 0
-    for (let x = -r; x <= r; x++) sum += gray[y * w + clamp(x, 0, w - 1)]
-    for (let x = 0; x < w; x++) {
-      tmp[y * w + x] = sum
-      const x1 = clamp(x - r, 0, w - 1)
-      const x2 = clamp(x + r + 1, 0, w - 1)
-      sum += gray[y * w + x2] - gray[y * w + x1]
-    }
-  }
-  for (let x = 0; x < w; x++) {
-    let sum = 0
-    for (let y = -r; y <= r; y++) sum += tmp[clamp(y, 0, h - 1) * w + x]
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = Math.round(sum / (size * size))
-      const y1 = clamp(y - r, 0, h - 1)
-      const y2 = clamp(y + r + 1, 0, h - 1)
-      sum += tmp[y2 * w + x] - tmp[y1 * w + x]
-    }
-  }
-  return out
-}
+  let contours = new cv.MatVector();
+  let hierarchy = new cv.Mat();
+  cv.findContours(bin, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+  bin.delete(); hierarchy.delete();
 
-function clamp(v, a, b) { return v < a ? a : (v > b ? b : v) }
-
-function foregroundMask(gray, w, h) {
-  const blur = boxBlur(gray, w, h, 2)
-  // Sobel magnitude
-  const mag = new Uint8Array(w * h)
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x
-      const gx = -blur[i - w - 1] - 2 * blur[i - 1] - blur[i + w - 1] + blur[i - w + 1] + 2 * blur[i + 1] + blur[i + w + 1]
-      const gy = -blur[i - w - 1] - 2 * blur[i - w] - blur[i - w + 1] + blur[i + w - 1] + 2 * blur[i + w] + blur[i + w + 1]
-      const m = Math.min(255, (Math.abs(gx) + Math.abs(gy)) >> 2)
-      mag[i] = m
-    }
-  }
-  // threshold: Otsu-ish simple adaptive
-  let sum = 0; for (let i = 0; i < mag.length; i++) sum += mag[i]
-  const mean = sum / mag.length
-  let variance = 0; for (let i = 0; i < mag.length; i++) { const d = mag[i] - mean; variance += d * d }
-  const std = Math.sqrt(variance / mag.length)
-  const thresh = Math.max(10, Math.min(60, mean + std * 0.8))
-
-  const bin = new Uint8Array(w * h)
-  for (let i = 0; i < mag.length; i++) bin[i] = mag[i] > thresh ? 1 : 0
-
-  // dilate then erode (close) to fill gaps
-  const dil = dilate(bin, w, h, 2)
-  const closed = erode(dil, w, h, 2)
-  return closed
-}
-
-function dilate(bin, w, h, r) {
-  const out = new Uint8Array(w * h)
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (!bin[y * w + x]) continue
-      for (let dy = -r; dy <= r; dy++) {
-        const ny = y + dy; if (ny < 0 || ny >= h) continue
-        for (let dx = -r; dx <= r; dx++) {
-          const nx = x + dx; if (nx < 0 || nx >= w) continue
-          out[ny * w + nx] = 1
+  let best = null;
+  let bestScore = -1;
+  for (let i = 0; i < contours.size(); i++) {
+    const cnt = contours.get(i);
+    const area = cv.contourArea(cnt);
+    if (area < imgArea * 0.08 || area > imgArea * 0.995) { cnt.delete(); continue; }
+    const peri = cv.arcLength(cnt, true);
+    const epsilons = [0.012, 0.018, 0.025, 0.035, 0.045].map(f => f * peri);
+    for (let ei = 0; ei < epsilons.length; ei++) {
+      const approx = new cv.Mat();
+      cv.approxPolyDP(cnt, approx, epsilons[ei], true);
+      if (approx.rows === 4 && cv.isContourConvex(approx)) {
+        const a = cv.contourArea(approx);
+        if (a < imgArea * 0.08) { approx.delete(); continue; }
+        // score: prefer larger area and aspect ratio close to ID card
+        const pts = matToPoints(approx);
+        const ordered = orderPoints(pts);
+        const wTop = dist(ordered[0], ordered[1]);
+        const wBot = dist(ordered[3], ordered[2]);
+        const hL = dist(ordered[0], ordered[3]);
+        const hR = dist(ordered[1], ordered[2]);
+        const aw = (wTop + wBot) / 2;
+        const ah = (hL + hR) / 2;
+        const aspect = Math.max(aw, ah) / Math.max(1, Math.min(aw, ah));
+        const aspectScore = 1 - Math.min(1, Math.abs(aspect - 1.585) / 1.585); // id card ~1.585
+        const rectArea = aw * ah;
+        const rectangularity = a / Math.max(1, rectArea);
+        const score = (a / imgArea) * 0.55 + aspectScore * 0.25 + rectangularity * 0.2;
+        if (score > bestScore) {
+          bestScore = score;
+          best = pts;
         }
       }
+      approx.delete();
     }
+    cnt.delete();
   }
-  return out
+  contours.delete();
+
+  // accept only decent score
+  if (best && bestScore > 0.12) return best;
+  return null;
 }
 
-function erode(bin, w, h, r) {
-  const out = new Uint8Array(w * h)
-  for (let y = r; y < h - r; y++) {
-    for (let x = r; x < w - r; x++) {
-      let ok = 1
-      for (let dy = -r; dy <= r && ok; dy++) {
-        for (let dx = -r; dx <= r; dx++) {
-          if (!bin[(y + dy) * w + (x + dx)]) { ok = 0; break }
-        }
-      }
-      out[y * w + x] = ok
+function minAreaRectStrategy(cv, gray, imgArea) {
+  let blur = new cv.Mat();
+  cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+  let bin = new cv.Mat();
+  cv.threshold(blur, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+  // pick polarity that gives a central-ish blob
+  let contours = new cv.MatVector();
+  let hierarchy = new cv.Mat();
+  cv.findContours(bin, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+  let bestRect = null; let bestArea = 0;
+  for (let i = 0; i < contours.size(); i++) {
+    const cnt = contours.get(i);
+    const area = cv.contourArea(cnt);
+    if (area > bestArea && area > imgArea * 0.08 && area < imgArea * 0.98) {
+      bestArea = area;
+      const rect = cv.minAreaRect(cnt);
+      const pts = cv.RotatedRect.points(rect);
+      bestRect = pts.map(p => ({ x: p.x, y: p.y }));
     }
+    cnt.delete();
   }
-  return out
+  contours.delete(); hierarchy.delete(); bin.delete(); blur.delete();
+  return bestRect;
 }
 
-function findQuad(mask, w, h) {
-  // collect boundary points of foreground regions; pick largest component by bbox area
-  const visited = new Uint8Array(w * h)
-  let bestPts = null
-  let bestArea = 0
-  const imgArea = w * h
-
-  const dirs = [[1,0],[-1,0],[0,1],[0,-1]]
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const idx = y * w + x
-      if (!mask[idx] || visited[idx]) continue
-      // BFS to collect component and its boundary
-      const q = [idx]
-      visited[idx] = 1
-      let minX = x, maxX = x, minY = y, maxY = y, count = 0
-      const boundary = []
-      for (let head = 0; head < q.length; head++) {
-        const cur = q[head]
-        const cy = (cur / w) | 0
-        const cx = cur % w
-        count++
-        if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
-        if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
-        let isBorder = false
-        for (let d = 0; d < 4; d++) {
-          const nx = cx + dirs[d][0], ny = cy + dirs[d][1]
-          if (nx < 0 || ny < 0 || nx >= w || ny >= h) { isBorder = true; continue }
-          const ni = ny * w + nx
-          if (!mask[ni]) { isBorder = true; continue }
-          if (!visited[ni]) { visited[ni] = 1; q.push(ni) }
-        }
-        if (isBorder) boundary.push({ x: cx, y: cy })
-      }
-      const area = (maxX - minX) * (maxY - minY)
-      if (count < imgArea * 0.03) continue // too small
-      if (area > bestArea) {
-        bestArea = area
-        bestPts = boundary.length > 0 ? boundary : q.map(i => ({ x: i % w, y: (i / w) | 0 }))
-      }
-    }
+function matToPoints(approx) {
+  const pts = [];
+  for (let i = 0; i < approx.rows; i++) {
+    pts.push({ x: approx.data32S[i * 2], y: approx.data32S[i * 2 + 1] });
   }
-
-  if (!bestPts || bestArea < imgArea * 0.05) return null
-
-  // subsample boundary points for speed
-  const pts = subsample(bestPts, 1500)
-  const hull = convexHull(pts)
-  if (hull.length < 4) return null
-  const quad = simplifyToQuad(hull)
-  if (!quad) return null
-
-  // sanity: quad area must be reasonable
-  const qa = polygonArea(quad)
-  if (qa < imgArea * 0.05 || qa > imgArea * 0.99) return null
-  return quad
-}
-
-function subsample(pts, max) {
-  if (pts.length <= max) return pts
-  const step = Math.ceil(pts.length / max)
-  const out = []
-  for (let i = 0; i < pts.length; i += step) out.push(pts[i])
-  return out
-}
-
-function convexHull(points) {
-  if (points.length < 3) return points.slice()
-  const pts = points.slice().sort((a, b) => a.x === b.x ? a.y - b.y : a.x - b.x)
-  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-  const lower = []
-  for (const p of pts) {
-    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop()
-    lower.push(p)
-  }
-  const upper = []
-  for (let i = pts.length - 1; i >= 0; i--) {
-    const p = pts[i]
-    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop()
-    upper.push(p)
-  }
-  upper.pop(); lower.pop()
-  return lower.concat(upper)
-}
-
-function polygonArea(pts) {
-  let a = 0
-  for (let i = 0; i < pts.length; i++) {
-    const j = (i + 1) % pts.length
-    a += pts[i].x * pts[j].y - pts[j].x * pts[i].y
-  }
-  return Math.abs(a) / 2
-}
-
-function perpendicularDistance(p, a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y
-  const lenSq = dx * dx + dy * dy
-  if (lenSq === 0) return dist(p, a)
-  return Math.abs(dy * p.x - dx * p.y + b.x * a.y - b.y * a.x) / Math.sqrt(lenSq)
-}
-
-function simplifyToQuad(hull) {
-  // Ramer-Douglas-Peucker until we get <= 4 points, then pick best 4
-  let eps = 2
-  let simplified = rdpClosed(hull, eps)
-  let guard = 0
-  while (simplified.length > 4 && guard < 60) {
-    eps *= 1.5
-    simplified = rdpClosed(hull, eps)
-    guard++
-  }
-  if (simplified.length === 4) return simplified
-  if (simplified.length < 4) {
-    // fallback: pick 4 extreme points
-    return extremeQuad(hull)
-  }
-  // more than 4: pick 4 points that maximize area
-  return pickBestQuad(simplified)
-}
-
-function rdpClosed(points, eps) {
-  if (points.length <= 4) return points.slice()
-  // find farthest pair to split
-  let maxD = 0, idx = 0
-  for (let i = 1; i < points.length; i++) {
-    const d = dist(points[0], points[i])
-    if (d > maxD) { maxD = d; idx = i }
-  }
-  const a = rdpOpen(points.slice(0, idx + 1), eps)
-  const b = rdpOpen(points.slice(idx).concat([points[0]]), eps)
-  return a.slice(0, -1).concat(b.slice(0, -1))
-}
-
-function rdpOpen(points, eps) {
-  if (points.length < 3) return points.slice()
-  let maxD = 0, idx = 0
-  const a = points[0], b = points[points.length - 1]
-  for (let i = 1; i < points.length - 1; i++) {
-    const d = perpendicularDistance(points[i], a, b)
-    if (d > maxD) { maxD = d; idx = i }
-  }
-  if (maxD > eps) {
-    const left = rdpOpen(points.slice(0, idx + 1), eps)
-    const right = rdpOpen(points.slice(idx), eps)
-    return left.slice(0, -1).concat(right)
-  }
-  return [a, b]
-}
-
-function extremeQuad(hull) {
-  if (hull.length < 4) return null
-  // pick points with min sum, max sum, min diff, max diff
-  let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity
-  let tl, br, tr, bl
-  for (const p of hull) {
-    const s = p.x + p.y
-    const d = p.y - p.x
-    if (s < minSum) { minSum = s; tl = p }
-    if (s > maxSum) { maxSum = s; br = p }
-    if (d < minDiff) { minDiff = d; tr = p }
-    if (d > maxDiff) { maxDiff = d; bl = p }
-  }
-  const pts = [tl, tr, br, bl]
-  // ensure unique
-  const uniq = []
-  for (const p of pts) {
-    if (!uniq.some(q => q.x === p.x && q.y === p.y)) uniq.push(p)
-  }
-  return uniq.length === 4 ? uniq : null
-}
-
-function pickBestQuad(points) {
-  // if small number of points, try combinations; else reduce
-  let pts = points
-  if (pts.length > 8) {
-    // keep 8 most distant from centroid
-    const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length
-    const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length
-    pts = pts.slice().sort((a, b) => dist(b, { x: cx, y: cy }) - dist(a, { x: cx, y: cy })).slice(0, 8)
-    pts = convexHull(pts)
-  }
-  if (pts.length === 4) return pts
-  if (pts.length < 4) return extremeQuad(points)
-  let best = null, bestArea = 0
-  const n = pts.length
-  // brute force combinations C(n,4) (n <= 8 => 70)
-  for (let i = 0; i < n; i++)
-    for (let j = i + 1; j < n; j++)
-      for (let k = j + 1; k < n; k++)
-        for (let l = k + 1; l < n; l++) {
-          const quad = [pts[i], pts[j], pts[k], pts[l]]
-          const a = polygonArea(quad)
-          if (a > bestArea) { bestArea = a; best = quad }
-        }
-  return best ? orderPoints(best) : extremeQuad(points)
+  return pts;
 }
 
 function orderPoints(pts) {
-  const sum = pts.map(p => p.x + p.y)
-  const diff = pts.map(p => p.y - p.x)
-  const tl = pts[sum.indexOf(Math.min(...sum))]
-  const br = pts[sum.indexOf(Math.max(...sum))]
-  const tr = pts[diff.indexOf(Math.min(...diff))]
-  const bl = pts[diff.indexOf(Math.max(...diff))]
-  return [tl, tr, br, bl]
+  const sum = pts.map(p => p.x + p.y);
+  const diff = pts.map(p => p.y - p.x);
+  const tl = pts[sum.indexOf(Math.min(...sum))];
+  const br = pts[sum.indexOf(Math.max(...sum))];
+  const tr = pts[diff.indexOf(Math.min(...diff))];
+  const bl = pts[diff.indexOf(Math.max(...diff))];
+  return [tl, tr, br, bl];
 }
 
-function solveHomography(src, dst) {
-  // src, dst: arrays of 4 {x,y}, map src -> dst
-  // solve Ah = b for 8 unknowns
-  const A = []
-  const B = []
-  for (let i = 0; i < 4; i++) {
-    const xs = src[i].x, ys = src[i].y
-    const xd = dst[i].x, yd = dst[i].y
-    A.push([xs, ys, 1, 0, 0, 0, -xd * xs, -xd * ys]); B.push(xd)
-    A.push([0, 0, 0, xs, ys, 1, -yd * xs, -yd * ys]); B.push(yd)
-  }
-  const h = solve8(A, B)
-  if (!h) return null
-  return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]
+// Rotate corner mapping so the resulting rectangle orientation matches target aspect.
+function alignQuadToTarget(ordered, targetRatio) {
+  const [tl, tr, br, bl] = ordered;
+  const w = (dist(tl, tr) + dist(bl, br)) / 2;
+  const h = (dist(tl, bl) + dist(tr, br)) / 2;
+  const quadIsLandscape = w >= h;
+  const targetIsLandscape = targetRatio >= 1;
+  if (quadIsLandscape === targetIsLandscape) return [tl, tr, br, bl];
+  // rotate corners 90deg: top edge becomes side
+  return [tr, br, bl, tl];
 }
 
-function solve8(A, b) {
-  // Gaussian elimination with partial pivoting
-  const n = 8
-  const M = A.map((row, i) => row.concat([b[i]]))
-  for (let col = 0; col < n; col++) {
-    let pivot = col
-    for (let r = col + 1; r < n; r++) if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r
-    if (Math.abs(M[pivot][col]) < 1e-12) return null
-    if (pivot !== col) { const t = M[col]; M[col] = M[pivot]; M[pivot] = t }
-    const div = M[col][col]
-    for (let k = col; k <= n; k++) M[col][k] /= div
-    for (let r = 0; r < n; r++) {
-      if (r === col) continue
-      const f = M[r][col]
-      if (Math.abs(f) < 1e-12) continue
-      for (let k = col; k <= n; k++) M[r][k] -= f * M[col][k]
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+function computeOutputSize(ordered, targetRatio) {
+  const [tl, tr, br, bl] = ordered;
+  const widthA = dist(br, bl);
+  const widthB = dist(tr, tl);
+  const maxW = Math.max(widthA, widthB);
+  const heightA = dist(tr, br);
+  const heightB = dist(tl, bl);
+  const maxH = Math.max(heightA, heightB);
+  const targetIsLandscape = targetRatio >= 1;
+
+  // Use the detected size but force exact target ratio (matches placeholder exactly).
+  let outW, outH;
+  if (targetIsLandscape) {
+    outW = Math.round(maxW);
+    outH = Math.round(outW / targetRatio);
+    // if detected height is much larger, prefer height as base
+    if (Math.abs(outH - maxH) > Math.abs(outW - maxW) * 0.6) {
+      outH = Math.round(maxH);
+      outW = Math.round(outH * targetRatio);
+    }
+  } else {
+    outH = Math.round(maxH);
+    outW = Math.round(outH * targetRatio);
+    if (Math.abs(outW - maxW) > Math.abs(outH - maxH) * 0.6) {
+      outW = Math.round(maxW);
+      outH = Math.round(outW / targetRatio);
     }
   }
-  return M.map(row => row[n])
+
+  outW = clampInt(outW, 360, 2600);
+  outH = clampInt(outH, 220, 2600);
+  // enforce exact ratio
+  if (targetIsLandscape) outH = Math.max(220, Math.round(outW / targetRatio));
+  else outW = Math.max(220, Math.round(outH * targetRatio));
+  return { w: outW, h: outH };
 }
 
-function invert3(m) {
-  // m is 9 elements row-major
-  const [a,b,c,d,e,f,g,h,i] = m
-  const A = e*i - f*h, B = -(d*i - f*g), C = d*h - e*g
-  const D = -(b*i - c*h), E = a*i - c*g, F = -(a*h - b*g)
-  const G = b*f - c*e, H = -(a*f - c*d), I = a*e - b*d
-  const det = a*A + b*B + c*C
-  if (Math.abs(det) < 1e-12) return null
-  const invDet = 1 / det
-  return [A*invDet, D*invDet, G*invDet, B*invDet, E*invDet, H*invDet, C*invDet, F*invDet, I*invDet]
-}
-
-function warpPerspective(src, sw, sh, quad, outW, outH) {
-  // quad is [tl,tr,br,bl] in source coords
-  const dst = [{x:0,y:0},{x:outW,y:0},{x:outW,y:outH},{x:0,y:outH}]
-  const H = solveHomography(dst, quad) // maps dst -> src
-  if (!H) {
-    // fallback: just crop bounding rect
-    return cropRect(src, sw, sh, quad, outW, outH)
-  }
-  const out = new Uint8ClampedArray(outW * outH * 4)
-  for (let y = 0; y < outH; y++) {
-    for (let x = 0; x < outW; x++) {
-      const den = H[6]*x + H[7]*y + H[8]
-      const sx = (H[0]*x + H[1]*y + H[2]) / den
-      const sy = (H[3]*x + H[4]*y + H[5]) / den
-      const di = (y * outW + x) * 4
-      bilinear(src, sw, sh, sx, sy, out, di)
-    }
-  }
-  return out
-}
-
-function bilinear(src, sw, sh, sx, sy, out, di) {
-  const x0 = Math.floor(sx), y0 = Math.floor(sy)
-  const x1 = x0 + 1, y1 = y0 + 1
-  const fx = sx - x0, fy = sy - y0
-  const x0c = clamp(x0, 0, sw - 1), x1c = clamp(x1, 0, sw - 1)
-  const y0c = clamp(y0, 0, sh - 1), y1c = clamp(y1, 0, sh - 1)
-  const i00 = (y0c * sw + x0c) * 4
-  const i10 = (y0c * sw + x1c) * 4
-  const i01 = (y1c * sw + x0c) * 4
-  const i11 = (y1c * sw + x1c) * 4
-  const w00 = (1 - fx) * (1 - fy)
-  const w10 = fx * (1 - fy)
-  const w01 = (1 - fx) * fy
-  const w11 = fx * fy
-  for (let c = 0; c < 4; c++) {
-    out[di + c] = src[i00 + c] * w00 + src[i10 + c] * w10 + src[i01 + c] * w01 + src[i11 + c] * w11
-  }
-  if (out[di + 3] === 0) out[di + 3] = 255
-}
-
-function cropRect(src, sw, sh, quad, outW, outH) {
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-  for (const p of quad) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
-  minX = clamp(Math.floor(minX), 0, sw-1); minY = clamp(Math.floor(minY), 0, sh-1)
-  maxX = clamp(Math.ceil(maxX), 0, sw-1); maxY = clamp(Math.ceil(maxY), 0, sh-1)
-  const cw = Math.max(1, maxX - minX), ch = Math.max(1, maxY - minY)
-  const out = new Uint8ClampedArray(outW * outH * 4)
-  for (let y = 0; y < outH; y++) {
-    const sy = minY + (y / outH) * ch
-    for (let x = 0; x < outW; x++) {
-      const sx = minX + (x / outW) * cw
-      bilinear(src, sw, sh, sx, sy, out, (y * outW + x) * 4)
-    }
-  }
-  return out
-}
+function clampInt(v, a, b) { return Math.max(a, Math.min(b, v|0)); }
 
 function insetQuad(quad, w, h, frac) {
-  // Move each corner slightly toward centroid to trim edge/background.
-  const cx = quad.reduce((s,p)=>s+p.x,0)/4
-  const cy = quad.reduce((s,p)=>s+p.y,0)/4
+  const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) / 4;
+  const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) / 4;
   return quad.map(p => ({
-    x: clamp(p.x + (cx - p.x) * frac, 0, w - 1),
-    y: clamp(p.y + (cy - p.y) * frac, 0, h - 1),
-  }))
+    x: Math.max(0, Math.min(w - 1, p.x + (cx - p.x) * frac)),
+    y: Math.max(0, Math.min(h - 1, p.y + (cy - p.y) * frac)),
+  }));
 }
 
-function enhance(rgba, w, h) {
-  // Mild contrast + white-balance stretch to make ID readable without heavy distortion.
-  const n = w * h
-  // sample histogram per channel
-  const histR = new Uint32Array(256), histG = new Uint32Array(256), histB = new Uint32Array(256)
-  for (let i = 0, p = 0; i < n; i++, p += 4) {
-    histR[rgba[p]]++; histG[rgba[p+1]]++; histB[rgba[p+2]]++
+function cropBorder(cv, mat, px) {
+  const p = Math.min(px, Math.floor(mat.cols * 0.03), Math.floor(mat.rows * 0.03));
+  if (p < 1) return mat;
+  const rect = new cv.Rect(p, p, mat.cols - p * 2, mat.rows - p * 2);
+  const cropped = mat.roi(rect);
+  const out = cropped.clone();
+  cropped.delete();
+  mat.delete();
+  return out;
+}
+
+function enhanceMat(cv, mat) {
+  // convert to LAB for lightness CLAHE-like stretch via normalize
+  try {
+    let lab = new cv.Mat();
+    cv.cvtColor(mat, lab, cv.COLOR_RGBA2RGB);
+    let rgb = lab;
+    // simple contrast stretch per channel
+    let channels = new cv.MatVector();
+    cv.split(rgb, channels);
+    for (let i = 0; i < channels.size(); i++) {
+      const ch = channels.get(i);
+      let dst = new cv.Mat();
+      cv.normalize(ch, dst, 0, 255, cv.NORM_MINMAX);
+      // mild gamma/contrast via addWeighted
+      cv.addWeighted(dst, 1.15, dst, 0, -15, dst);
+      channels.set(i, dst);
+      ch.delete();
+    }
+    let merged = new cv.Mat();
+    cv.merge(channels, merged);
+    // convert back to RGBA
+    cv.cvtColor(merged, mat, cv.COLOR_RGB2RGBA);
+    merged.delete(); channels.delete(); rgb.delete();
+  } catch (e) {
+    // ignore enhancement errors
   }
-  const clip = Math.floor(n * 0.01)
-  const loHi = (hist) => {
-    let cum = 0, lo = 0, hi = 255
-    for (let i = 0; i < 256; i++) { cum += hist[i]; if (cum > clip) { lo = i; break } }
-    cum = 0
-    for (let i = 255; i >= 0; i--) { cum += hist[i]; if (cum > clip) { hi = i; break } }
-    if (hi <= lo) { lo = 0; hi = 255 }
-    return [lo, hi]
-  }
-  const [rLo,rHi] = loHi(histR), [gLo,gHi] = loHi(histG), [bLo,bHi] = loHi(histB)
-  const mapCh = (v, lo, hi) => {
-    const t = (v - lo) * 255 / (hi - lo)
-    // slight contrast S-curve
-    const n = clamp(t, 0, 255) / 255
-    const s = n + (n - 0.5) * 0.18
-    return clamp(Math.round(clamp(s,0,1) * 255), 0, 255)
-  }
-  const out = new Uint8ClampedArray(rgba.length)
-  for (let i = 0, p = 0; i < n; i++, p += 4) {
-    out[p] = mapCh(rgba[p], rLo, rHi)
-    out[p+1] = mapCh(rgba[p+1], gLo, gHi)
-    out[p+2] = mapCh(rgba[p+2], bLo, bHi)
-    out[p+3] = 255
-  }
-  return out
+}
+
+// ---------- Fallback (pure JS) ----------
+function detectAndWarpFallback(srcBuf, w, h, targetRatio) {
+  // Minimal fallback: just return original
+  const out = new Uint8ClampedArray(srcBuf);
+  return { buffer: out.buffer, width: w, height: h, detected: false };
 }
