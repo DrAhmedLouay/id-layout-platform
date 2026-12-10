@@ -6,7 +6,7 @@ import {
 import { detectAndWarp, readFileAsDataUrl, rotateDataUrl, loadImage } from './lib/image'
 import { warpPerspectiveFromImageData } from './lib/warp'
 import ManualQuadCropper from './components/ManualQuadCropper.jsx'
-import { A4, PRESETS, computeLayout, defaultSettings, getCardSizeMm } from './lib/layout'
+import { A4, PRESETS, computeLayout, defaultSettings, getCardSizeMm, presetDims } from './lib/layout'
 import { exportPdf } from './lib/exportPdf'
 
 let uid = 0
@@ -16,7 +16,8 @@ function emptySide() {
   return { src: null, processed: null, name: null, detected: false, processing: false, error: null }
 }
 
-function newItem(name = 'وثيقة') {
+function newItem(name = 'وثيقة', preset = 'national_id') {
+  const d = presetDims(preset)
   return {
     id: newId(),
     name,
@@ -24,19 +25,26 @@ function newItem(name = 'وثيقة') {
     back: emptySide(),
     dxMm: 0,
     dyMm: 0,
+    preset: d.preset,
+    widthMm: d.widthMm,
+    heightMm: d.heightMm,
+    sides: d.sides,
   }
 }
 
 export default function App() {
-  const [items, setItems] = useState([newItem('وثيقة 1')])
   const [settings, setSettings] = useState(defaultSettings())
+  const [items, setItems] = useState([newItem('وثيقة 1', 'national_id')])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(null)
   const [manual, setManual] = useState(null) // {itemId, side, src, quad}
+  const [annotations, setAnnotations] = useState([])
+  const [annDraft, setAnnDraft] = useState({ text: '', xMm: 10, yMm: 10, fontMm: 4, color: '#111827' })
+  const [dragAnn, setDragAnn] = useState(null) // {id, offsetX, offsetY, pageIndex}
 
   const layout = useMemo(() => computeLayout(items, settings), [items, settings])
   const cardSize = useMemo(() => getCardSizeMm(settings), [settings])
-  const sides = layout.sides || 2
+  const sides = (PRESETS[settings.preset]?.sides === 1) ? 1 : 2
 
   const showNotice = (type, text) => {
     setNotice({ type, text })
@@ -76,7 +84,7 @@ export default function App() {
     const created = []
     const step = sides === 1 ? 1 : 2
     for (let i = 0; i < files.length; i += step) {
-      created.push(newItem(`وثيقة ${baseCount + created.length + 1}`))
+      created.push(newItem(`وثيقة ${baseCount + created.length + 1}`, settings.preset))
     }
     setItems(prev => {
       const base = (prev.length === 1 && !prev[0].front.src && !prev[0].back.src) ? [] : prev
@@ -102,7 +110,7 @@ export default function App() {
     showNotice('ok', `تم استيراد ${files.length} صورة`)
   }
 
-  const addEmptyItem = () => setItems(prev => [...prev, newItem(`وثيقة ${prev.length + 1}`)])
+  const addEmptyItem = () => setItems(prev => [...prev, newItem(`وثيقة ${prev.length + 1}`, settings.preset)])
 
   const removeItem = (id) => {
     setItems(prev => {
@@ -216,7 +224,7 @@ export default function App() {
   const onExportPdf = async () => {
     setBusy(true)
     try {
-      await exportPdf(items, settings)
+      await exportPdf(items, settings, annotations)
       showNotice('ok', 'تم تصدير PDF')
     } catch (e) {
       console.error(e)
@@ -227,6 +235,41 @@ export default function App() {
   }
 
   const onPrint = () => window.print()
+
+  const addAnnotation = () => {
+    const text = annDraft.text.trim()
+    if (!text) return
+    setAnnotations(prev => [...prev, { id: newId(), ...annDraft, text }])
+    setAnnDraft(d => ({ ...d, text: '' }))
+  }
+  const updateAnnotation = (id, patch) => setAnnotations(prev => prev.map(a => a.id === id ? { ...a, ...patch } : a))
+  const removeAnnotation = (id) => setAnnotations(prev => prev.filter(a => a.id !== id))
+
+  const onAnnPointerDown = (e, ann, pageIndex) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const startX = e.clientX
+    const startY = e.clientY
+    const originX = Number(ann.xMm) || 0
+    const originY = Number(ann.yMm) || 0
+    const target = e.currentTarget
+    const pageEl = target.closest('.print-area')
+    const rect = pageEl ? pageEl.getBoundingClientRect() : null
+    const mmPerPxX = rect ? (A4.widthMm / rect.width) : 0.264583
+    const mmPerPxY = rect ? (A4.heightMm / rect.height) : 0.264583
+
+    const onMove = (ev) => {
+      const dx = (ev.clientX - startX) * mmPerPxX
+      const dy = (ev.clientY - startY) * mmPerPxY
+      updateAnnotation(ann.id, { xMm: +(originX + dx).toFixed(2), yMm: +(originY + dy).toFixed(2) })
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-800">
@@ -292,7 +335,39 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            <div className="mb-4 p-3 rounded-lg border border-slate-200 bg-slate-50">
+              <div className="text-sm font-medium text-slate-700 mb-2">نص على الصفحة</div>
+              <div className="flex flex-col gap-2">
+                <textarea value={annDraft.text} onChange={(e) => setAnnDraft(d => ({ ...d, text: e.target.value }))} placeholder="اكتب النص هنا..." className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm min-h-[64px]" />
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="flex items-center gap-1">X (مم)
+                    <input type="number" value={annDraft.xMm} onChange={(e)=>setAnnDraft(d=>({...d,xMm:e.target.value}))} className="w-20 border border-slate-300 rounded px-2 py-1" />
+                  </label>
+                  <label className="flex items-center gap-1">Y (مم)
+                    <input type="number" value={annDraft.yMm} onChange={(e)=>setAnnDraft(d=>({...d,yMm:e.target.value}))} className="w-20 border border-slate-300 rounded px-2 py-1" />
+                  </label>
+                  <label className="flex items-center gap-1">حجم
+                    <input type="number" step="0.5" value={annDraft.fontMm} onChange={(e)=>setAnnDraft(d=>({...d,fontMm:e.target.value}))} className="w-20 border border-slate-300 rounded px-2 py-1" />
+                  </label>
+                  <input type="color" value={annDraft.color} onChange={(e)=>setAnnDraft(d=>({...d,color:e.target.value}))} className="w-9 h-8 border border-slate-300 rounded" />
+                  <button onClick={addAnnotation} className="px-3 py-1.5 rounded bg-emerald-600 text-white">إضافة نص</button>
+                </div>
+                {annotations.length > 0 && (
+                  <div className="space-y-1 mt-1">
+                    {annotations.map((a, i) => (
+                      <div key={a.id} className="flex items-center gap-2 text-xs bg-white border border-slate-200 rounded px-2 py-1">
+                        <span className="flex-1 truncate">{i+1}. {a.text}</span>
+                        <button onClick={() => removeAnnotation(a.id)} className="text-rose-600">حذف</button>
+                      </div>
+                    ))}
+                    <p className="text-[11px] text-slate-500">يمكنك سحب النص فوق صفحة A4 لتغيير موضعه.</p>
+                  </div>
+                )}
+              </div>
+            </div>
             <p className="text-xs text-slate-500 mb-3">{sides === 1 ? 'اختر صورة واحدة لكل وثيقة (وجه واحد). يمكنك اختيار عدة صور دفعة واحدة.' : 'اختر صورتين لكل وثيقة (أمامي ثم خلفي). يمكنك أيضاً اختيار عدة صور دفعة واحدة وسيتم توزيعها تلقائياً.'}</p>
+            <p className="text-[11px] text-slate-500 mb-3">يمكنك تغيير “نوع الوثيقة” من الإعدادات قبل الإضافة لإدراج نماذج مختلفة في نفس الصفحة.</p>
 
             <div className="space-y-3 max-h-[60vh] overflow-auto pr-1">
               {items.map((item, idx) => (
@@ -330,18 +405,26 @@ export default function App() {
           </div>
 
           <div className="space-y-6 overflow-auto pb-8">
-            {layout.pages.map((pageItems, pIdx) => (
+            {layout.pages.map((page, pIdx) => (
               <A4Page
                 key={pIdx}
                 pageIndex={pIdx}
-                items={pageItems}
+                page={page}
                 layout={layout}
                 settings={settings}
+                annotations={annotations}
+                onAnnPointerDown={onAnnPointerDown}
               />
             ))}
           </div>
         </div>
       </div>
+
+      <footer className="no-print border-t border-slate-200 bg-white py-4 mt-6">
+        <div className="max-w-[1600px] mx-auto px-4 text-center text-sm text-slate-600">
+          المنصة من تصميم وتطوير الدكتور المهندس احمد لؤي احمد
+        </div>
+      </footer>
     </div>
   )
 }
@@ -393,10 +476,6 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
           <input type="number" step="1" value={settings.gapMm} onChange={(e) => set('gapMm', e.target.value)} className="w-full border border-slate-300 rounded-lg px-3 py-2" />
         </label>
         <label className="flex items-center gap-2 col-span-2 mt-1">
-          <input type="checkbox" checked={settings.showCutMarks} onChange={(e) => set('showCutMarks', e.target.checked)} />
-          <span className="text-slate-700">إظهار حدود القص</span>
-        </label>
-        <label className="flex items-center gap-2 col-span-2">
           <input type="checkbox" checked={settings.showLabels} onChange={(e) => set('showLabels', e.target.checked)} />
           <span className="text-slate-700">إظهار أسماء الوثائق</span>
         </label>
@@ -508,9 +587,10 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
   )
 }
 
-function A4Page({ pageIndex, items, layout, settings }) {
-  const { cardW, cardH, margin, gap, sides } = layout
+function A4Page({ pageIndex, page, layout, settings, annotations, onAnnPointerDown }) {
+  const { margin, gap } = layout
   const mm = (v) => `${v}mm`
+  const rows = page?.rows || []
 
   return (
     <div className="flex justify-center">
@@ -522,21 +602,51 @@ function A4Page({ pageIndex, items, layout, settings }) {
           padding: mm(margin),
           boxSizing: 'border-box',
           breakAfter: 'page',
+          overflow: 'hidden',
         }}
       >
         <div className="absolute top-2 left-3 text-[9px] text-slate-300 no-print">A4 • صفحة {pageIndex + 1}</div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: mm(gap) }}>
-          {items.map((item) => (
-            <div key={item.id} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start', transform: `translate(${mm(item.dxMm || 0)}, ${mm(-(item.dyMm || 0))})` }}>
-              <CardSlot img={item.front?.processed} w={cardW} h={cardH} label={settings.showLabels ? (sides === 1 ? item.name : `${item.name} - أمامي`) : null} showCut={settings.showCutMarks} />
-              {sides === 2 && <CardSlot img={item.back?.processed} w={cardW} h={cardH} label={settings.showLabels ? `${item.name} - خلفي` : null} showCut={settings.showCutMarks} />}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: mm(gap), position: 'relative' }}>
+          {rows.map((row, ri) => (
+            <div key={ri} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start', minHeight: mm(row.h) }}>
+              {row.items.map((item) => (
+                <div key={item.id} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start', transform: `translate(${mm(item.dxMm || 0)}, ${mm(-(item.dyMm || 0))})` }}>
+                  <CardSlot img={item.front?.processed} w={item._w} h={item._h} label={settings.showLabels ? (item.sides === 1 ? item.name : `${item.name} - أمامي`) : null} showCut={settings.showCutMarks} />
+                  {item.sides === 2 && <CardSlot img={item.back?.processed} w={item._w} h={item._h} label={settings.showLabels ? `${item.name} - خلفي` : null} showCut={settings.showCutMarks} />}
+                </div>
+              ))}
             </div>
           ))}
-          {items.length === 0 && (
+          {rows.length === 0 && (
             <div className="h-full w-full flex items-center justify-center text-slate-300 text-sm" style={{ minHeight: mm(100) }}>
               لا توجد وثائق بعد — قم باستيراد الصور
             </div>
           )}
+        </div>
+
+        {/* annotations overlay */}
+        <div className="absolute inset-0" style={{ pointerEvents: 'none' }}>
+          {(annotations || []).map((a) => (
+            <div
+              key={a.id}
+              onPointerDown={(e) => onAnnPointerDown(e, a, pageIndex)}
+              style={{
+                position: 'absolute',
+                left: mm(a.xMm || 0),
+                top: mm(a.yMm || 0),
+                fontSize: mm(a.fontMm || 4),
+                color: a.color || '#111827',
+                whiteSpace: 'pre-wrap',
+                cursor: 'move',
+                pointerEvents: 'auto',
+                lineHeight: 1.35,
+                fontFamily: '"IBM Plex Sans Arabic", Arial, sans-serif',
+                userSelect: 'none',
+              }}
+            >
+              {a.text}
+            </div>
+          ))}
         </div>
       </div>
     </div>
@@ -544,16 +654,17 @@ function A4Page({ pageIndex, items, layout, settings }) {
 }
 
 function CardSlot({ img, w, h, label, showCut }) {
+  const showFrame = showCut || !img
   return (
     <div style={{ width: `${w}mm` }}>
       <div
         style={{
           width: `${w}mm`,
           height: `${h}mm`,
-          border: showCut ? '0.3mm dashed #94a3b8' : '0.3mm solid #e2e8f0',
-          borderRadius: '2mm',
+          border: showFrame ? (showCut ? '0.3mm dashed #94a3b8' : '0.3mm solid #e2e8f0') : 'none',
+          borderRadius: showFrame ? '2mm' : '0',
           overflow: 'hidden',
-          background: '#f8fafc',
+          background: img ? 'transparent' : '#f8fafc',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -561,7 +672,7 @@ function CardSlot({ img, w, h, label, showCut }) {
         }}
       >
         {img ? (
-          <img src={img} alt="" style={{ width: '100%', height: '100%', objectFit: 'fill' }} />
+          <img src={img} alt="" style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block' }} />
         ) : (
           <span style={{ fontSize: '9px', color: '#cbd5e1' }}>فارغ</span>
         )}

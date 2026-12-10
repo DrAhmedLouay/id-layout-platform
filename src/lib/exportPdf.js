@@ -44,9 +44,31 @@ async function embedDataUrl(pdfDoc, dataUrl) {
 
 const mmToPt = (mm) => (mm / 25.4) * 72
 
-export async function exportPdf(items, settings) {
+async function drawTextAsPng(text, fontSizePx = 32, color = '#111827') {
+  const pad = 8
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d')
+  const font = `${fontSizePx}px "IBM Plex Sans Arabic", Arial, sans-serif`
+  ctx.font = font
+  const lines = String(text || '').split('\n')
+  const widths = lines.map(l => ctx.measureText(l).width)
+  const w = Math.ceil(Math.max(10, ...widths) + pad * 2)
+  const lineH = Math.ceil(fontSizePx * 1.35)
+  const h = Math.ceil(lineH * lines.length + pad * 2)
+  canvas.width = w
+  canvas.height = h
+  const c = canvas.getContext('2d')
+  c.font = font
+  c.fillStyle = color
+  c.textBaseline = 'top'
+  c.direction = 'rtl'
+  lines.forEach((l, i) => c.fillText(l, pad, pad + i * lineH))
+  return { dataUrl: canvas.toDataURL('image/png'), widthPx: w, heightPx: h }
+}
+
+export async function exportPdf(items, settings, annotations = []) {
   const layout = computeLayout(items, settings)
-  const { cardW, cardH, margin, gap, sides } = layout
+  const { margin, gap } = layout
   const pdfDoc = await PDFDocument.create()
   const pageW = mmToPt(A4.widthMm)
   const pageH = mmToPt(A4.heightMm)
@@ -60,38 +82,60 @@ export async function exportPdf(items, settings) {
     return p
   }
 
+  // pre-render text annotations as images
+  const annRendered = []
+  for (const ann of (annotations || [])) {
+    if (!ann || !String(ann.text || '').trim()) continue
+    const fontPx = Math.max(10, Math.round((Number(ann.fontMm) || 4) * 3.78))
+    const r = await drawTextAsPng(ann.text, fontPx, ann.color || '#111827')
+    const emb = await getEmbedded(r.dataUrl)
+    // width in mm based on pixel size at 96dpi
+    const wMm = (r.widthPx / 96) * 25.4
+    const hMm = (r.heightPx / 96) * 25.4
+    annRendered.push({ emb, xMm: Number(ann.xMm) || 0, yMm: Number(ann.yMm) || 0, wMm, hMm })
+  }
+
   for (let p = 0; p < layout.pages.length; p++) {
-    const pageItems = layout.pages[p]
+    const pageRows = layout.pages[p].rows || []
     const page = pdfDoc.addPage([pageW, pageH])
 
     let yTop = pageH - mmToPt(margin)
-    for (let i = 0; i < pageItems.length; i++) {
-      const item = pageItems[i]
-      const dx = mmToPt(Number(item.dxMm) || 0)
-      const dy = mmToPt(Number(item.dyMm) || 0)
-      const y = yTop - mmToPt(cardH) + dy
-      const xFront = mmToPt(margin) + dx
-      const frontImg = await getEmbedded(item.front?.processed)
+    for (let ri = 0; ri < pageRows.length; ri++) {
+      const row = pageRows[ri]
+      let xCursor = mmToPt(margin)
+      const rowH = row.h || 0
+      for (let ci = 0; ci < row.items.length; ci++) {
+        const item = row.items[ci]
+        const dx = mmToPt(Number(item.dxMm) || 0)
+        const dy = mmToPt(Number(item.dyMm) || 0)
+        const cardW = item._w
+        const cardH = item._h
+        const y = yTop - mmToPt(cardH) + dy
+        const xFront = xCursor + dx
 
-      if (frontImg) {
-        page.drawImage(frontImg, { x: xFront, y, width: mmToPt(cardW), height: mmToPt(cardH) })
-      } else {
-        drawPlaceholder(page, xFront, y, cardW, cardH)
-      }
-      if (settings.showCutMarks) drawCutRect(page, xFront, y, cardW, cardH)
-
-      if (sides === 2) {
-        const xBack = mmToPt(margin) + mmToPt(cardW) + mmToPt(gap) + dx
-        const backImg = await getEmbedded(item.back?.processed)
-        if (backImg) {
-          page.drawImage(backImg, { x: xBack, y, width: mmToPt(cardW), height: mmToPt(cardH) })
-        } else {
-          drawPlaceholder(page, xBack, y, cardW, cardH)
+        const frontImg = await getEmbedded(item.front?.processed)
+        if (frontImg) {
+          page.drawImage(frontImg, { x: xFront, y, width: mmToPt(cardW), height: mmToPt(cardH) })
         }
-        if (settings.showCutMarks) drawCutRect(page, xBack, y, cardW, cardH)
-      }
 
-      yTop = yTop - mmToPt(cardH) - mmToPt(gap)
+        if (item.sides === 2) {
+          const xBack = xFront + mmToPt(cardW) + mmToPt(gap)
+          const backImg = await getEmbedded(item.back?.processed)
+          if (backImg) {
+            page.drawImage(backImg, { x: xBack, y, width: mmToPt(cardW), height: mmToPt(cardH) })
+          }
+        }
+
+        xCursor += mmToPt(item._blockW) + mmToPt(gap)
+      }
+      yTop = yTop - mmToPt(rowH) - mmToPt(gap)
+    }
+
+    // annotations (draw on top)
+    for (const ann of annRendered) {
+      const x = mmToPt(ann.xMm)
+      const y = pageH - mmToPt(ann.yMm) - mmToPt(ann.hMm)
+      page.drawImage(ann.emb, { x, y, width: mmToPt(ann.wMm), height: mmToPt(ann.hMm) })
     }
   }
 
