@@ -1,16 +1,230 @@
-/* Web worker: detect document quad and perspective-warp. Pure JS, no deps. */
+/* Worker: detect ID card quad and perspective-warp.
+   Tries OpenCV (robust) then falls back to pure-JS detector.
+   Protocol in:  {id, src(ArrayBuffer RGBA), width, height, targetRatio}
+   Protocol out: {id, ok, buffer, width, height, detected} */
 
-self.onmessage = (e) => {
-  const { id, src, width, height, targetRatio } = e.data
-  try {
-    const result = detectAndWarp(src, width, height, targetRatio || 85.6 / 54)
-    self.postMessage({ id, ok: true, ...result })
-  } catch (err) {
-    self.postMessage({ id, ok: false, error: String(err && err.message || err) })
-  }
+let cvReady = null;
+
+function loadCv() {
+  if (self.cv && self.cv.Mat) return Promise.resolve(self.cv);
+  if (cvReady) return cvReady;
+  cvReady = (async () => {
+    const base = 'https://docs.opencv.org/4.10.0/';
+    if (!self.cv || !self.cv.Mat) {
+      const resp = await fetch(base + 'opencv.js');
+      if (!resp.ok) throw new Error('opencv.js fetch failed');
+      const code = await resp.text();
+      // help emscripten locate wasm when evaluated from blob/module context
+      self.Module = {
+        locateFile: (path) => (path.endsWith('.wasm') ? base + path : path),
+      };
+      (0, eval)(code); // indirect eval in global scope
+    }
+    const cv = self.cv;
+    if (!cv) throw new Error('cv missing');
+    if (cv.Mat) return cv;
+    await new Promise((resolve, reject) => {
+      const prev = cv.onRuntimeInitialized;
+      cv.onRuntimeInitialized = () => { try { if (typeof prev === 'function') prev(); } catch (_) {} resolve(); };
+      let n = 0;
+      const t = setInterval(() => {
+        if (self.cv && self.cv.Mat) { clearInterval(t); resolve(); }
+        if (++n > 300) { clearInterval(t); reject(new Error('cv init timeout')); }
+      }, 100);
+    });
+    return self.cv;
+  })().catch((e) => { cvReady = null; throw e; });
+  return cvReady;
 }
 
-function detectAndWarp(srcBuf, w, h, targetRatio) {
+self.onmessage = async (e) => {
+  const { id, src, width, height, targetRatio } = e.data;
+  const ratio = targetRatio || 85.6 / 54;
+  try {
+    const cv = await loadCv();
+    const res = detectWithCv(cv, src, width, height, ratio);
+    if (res && res.detected) {
+      self.postMessage({ id, ok: true, ...res }, [res.buffer]);
+      return;
+    }
+    // fallback to pure JS
+    const js = detectAndWarpJS(src, width, height, ratio);
+    self.postMessage({ id, ok: true, ...js }, [js.buffer]);
+  } catch (err) {
+    try {
+      const js = detectAndWarpJS(src, width, height, ratio);
+      self.postMessage({ id, ok: true, ...js }, [js.buffer]);
+    } catch (err2) {
+      self.postMessage({ id, ok: false, error: String((err2 && err2.message) || err2) });
+    }
+  }
+};
+
+/* ---------------- OpenCV path ---------------- */
+function orderPoints(pts) {
+  const sortedBySum = [...pts].sort((a, b) => (a.x + a.y) - (b.x + b.y));
+  const tl = sortedBySum[0];
+  const br = sortedBySum[3];
+  const remaining = [sortedBySum[1], sortedBySum[2]];
+  const sortedByDiff = remaining.sort((a, b) => (a.y - a.x) - (b.y - b.x));
+  const tr = sortedByDiff[0];
+  const bl = sortedByDiff[1];
+  return [tl, tr, br, bl];
+}
+function getDistance(p1, p2) { return Math.hypot(p2.x - p1.x, p2.y - p1.y); }
+
+function detectWithCv(cv, srcBuf, w, h, targetRatio) {
+  const srcArr = new Uint8ClampedArray(srcBuf);
+  let src = cv.matFromImageData({ data: srcArr, width: w, height: h });
+  let gray = new cv.Mat();
+  let blurred = new cv.Mat();
+  let edges = new cv.Mat();
+  let contours = new cv.MatVector();
+  let hierarchy = new cv.Mat();
+  let resized = new cv.Mat();
+  try {
+    const maxDim = 1200;
+    const scale = Math.min(1, maxDim / Math.max(src.cols, src.rows));
+    cv.resize(src, resized, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
+
+    cv.cvtColor(resized, gray, cv.COLOR_RGBA2GRAY);
+    // contrast normalize
+    try {
+      const clahe = new cv.CLAHE(2.0, new cv.Size(8, 8));
+      clahe.apply(gray, gray);
+      clahe.delete();
+    } catch (_) {
+      cv.equalizeHist(gray, gray);
+    }
+    cv.bilateralFilter(gray, blurred, 9, 75, 75);
+
+    const meanVal = cv.mean(blurred)[0];
+    const lowerThresh = Math.max(20, 0.5 * meanVal);
+    const upperThresh = Math.min(220, 1.33 * meanVal);
+    cv.Canny(blurred, edges, lowerThresh, upperThresh);
+
+    const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5));
+    cv.morphologyEx(edges, edges, cv.MORPH_CLOSE, kernel);
+    cv.dilate(edges, edges, kernel);
+    kernel.delete();
+
+    cv.findContours(edges, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+    const imgArea = resized.cols * resized.rows;
+    let bestQuad = null;
+    let maxScore = 0;
+    const targetAspect = targetRatio >= 1 ? targetRatio : 1 / targetRatio;
+    const ratioTol = 0.35;
+
+    for (let i = 0; i < contours.size(); i++) {
+      const cnt = contours.get(i);
+      const area = cv.contourArea(cnt);
+      if (area < imgArea * 0.06 || area > imgArea * 0.98) { cnt.delete(); continue; }
+      const peri = cv.arcLength(cnt, true);
+      const approx = new cv.Mat();
+      cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
+      if (approx.rows === 4 && cv.isContourConvex(approx)) {
+        const pts = [];
+        for (let j = 0; j < 4; j++) {
+          pts.push({ x: approx.data32S[j * 2] / scale, y: approx.data32S[j * 2 + 1] / scale });
+        }
+        const [tl, tr, br, bl] = orderPoints(pts);
+        const widthTop = getDistance(tl, tr);
+        const widthBottom = getDistance(bl, br);
+        const heightLeft = getDistance(tl, bl);
+        const heightRight = getDistance(tr, br);
+        const avgW = (widthTop + widthBottom) / 2;
+        const avgH = (heightLeft + heightRight) / 2;
+        if (avgW < 40 || avgH < 40) { approx.delete(); cnt.delete(); continue; }
+        const aspect = Math.max(avgW, avgH) / Math.min(avgW, avgH);
+        const aspectDiff = Math.abs(aspect - targetAspect);
+        if (aspectDiff <= ratioTol) {
+          // rectangularity
+          const rectArea = avgW * avgH;
+          const rectangularity = Math.min(1, (area / (scale*scale)) / Math.max(1, rectArea));
+          const score = (area / imgArea) * 0.55 + (1 - aspectDiff / targetAspect) * 0.25 + rectangularity * 0.2;
+          if (score > maxScore) { maxScore = score; bestQuad = [tl, tr, br, bl]; }
+        }
+      }
+      approx.delete();
+      cnt.delete();
+    }
+
+    if (!bestQuad) {
+      return { buffer: srcArr.buffer, width: w, height: h, detected: false };
+    }
+
+    // Warp to exact target aspect, axis-aligned
+    const [tl, tr, br, bl] = bestQuad;
+    const quadW = (getDistance(tl, tr) + getDistance(bl, br)) / 2;
+    const quadH = (getDistance(tl, bl) + getDistance(tr, br)) / 2;
+    const targetIsLandscape = targetRatio >= 1;
+    const quadIsLandscape = quadW >= quadH;
+
+    let srcPtsOrdered = [tl, tr, br, bl];
+    // rotate corner mapping so orientation matches target
+    if (quadIsLandscape !== targetIsLandscape) {
+      srcPtsOrdered = [tr, br, bl, tl];
+    }
+
+    // compute output size (high res, exact aspect)
+    let outW, outH;
+    const base = Math.max(quadW, quadH);
+    if (targetIsLandscape) { outW = Math.round(base); outH = Math.round(outW / targetRatio); }
+    else { outH = Math.round(base); outW = Math.round(outH * targetRatio); }
+    outW = Math.max(600, Math.min(2600, outW));
+    outH = Math.max(380, Math.min(2600, outH));
+    if (targetIsLandscape) outH = Math.max(380, Math.round(outW / targetRatio));
+    else outW = Math.max(380, Math.round(outH * targetRatio));
+
+    // small inset to trim shadow/border
+    const inset = 0.008;
+    const cx = (srcPtsOrdered[0].x + srcPtsOrdered[1].x + srcPtsOrdered[2].x + srcPtsOrdered[3].x) / 4;
+    const cy = (srcPtsOrdered[0].y + srcPtsOrdered[1].y + srcPtsOrdered[2].y + srcPtsOrdered[3].y) / 4;
+    const insetPts = srcPtsOrdered.map(p => ({
+      x: Math.max(0, Math.min(w - 1, p.x + (cx - p.x) * inset)),
+      y: Math.max(0, Math.min(h - 1, p.y + (cy - p.y) * inset)),
+    }));
+
+    const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      insetPts[0].x, insetPts[0].y,
+      insetPts[1].x, insetPts[1].y,
+      insetPts[2].x, insetPts[2].y,
+      insetPts[3].x, insetPts[3].y,
+    ]);
+    const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0,0, outW,0, outW,outH, 0,outH]);
+    const M = cv.getPerspectiveTransform(srcTri, dstTri);
+    let warped = new cv.Mat();
+    cv.warpPerspective(src, warped, M, new cv.Size(outW, outH), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+
+    // mild enhancement (normalize contrast)
+    try {
+      let rgb = new cv.Mat();
+      cv.cvtColor(warped, rgb, cv.COLOR_RGBA2RGB);
+      let channels = new cv.MatVector();
+      cv.split(rgb, channels);
+      for (let c = 0; c < channels.size(); c++) {
+        const ch = channels.get(c);
+        const dst = new cv.Mat();
+        cv.normalize(ch, dst, 5, 250, cv.NORM_MINMAX);
+        channels.set(c, dst);
+        ch.delete();
+      }
+      const merged = new cv.Mat();
+      cv.merge(channels, merged);
+      cv.cvtColor(merged, warped, cv.COLOR_RGB2RGBA);
+      merged.delete(); channels.delete(); rgb.delete();
+    } catch (_) {}
+
+    const out = new Uint8ClampedArray(warped.data);
+    const result = { buffer: out.buffer, width: warped.cols, height: warped.rows, detected: true };
+    srcTri.delete(); dstTri.delete(); M.delete(); warped.delete();
+    return result;
+  } finally {
+    src.delete(); gray.delete(); blurred.delete(); edges.delete(); contours.delete(); hierarchy.delete(); resized.delete();
+  }
+}
+function detectAndWarpJS(srcBuf, w, h, targetRatio) {
   // srcBuf is a Uint8ClampedArray (RGBA) transferred
   const src = new Uint8ClampedArray(srcBuf)
   // downscale for detection
@@ -390,16 +604,6 @@ function pickBestQuad(points) {
           if (a > bestArea) { bestArea = a; best = quad }
         }
   return best ? orderPoints(best) : extremeQuad(points)
-}
-
-function orderPoints(pts) {
-  const sum = pts.map(p => p.x + p.y)
-  const diff = pts.map(p => p.y - p.x)
-  const tl = pts[sum.indexOf(Math.min(...sum))]
-  const br = pts[sum.indexOf(Math.max(...sum))]
-  const tr = pts[diff.indexOf(Math.min(...diff))]
-  const bl = pts[diff.indexOf(Math.max(...diff))]
-  return [tl, tr, br, bl]
 }
 
 function solveHomography(src, dst) {
