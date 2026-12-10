@@ -185,44 +185,39 @@ export default function App() {
   }
 
   const adjustTimers = useRef({})
+  const itemsRef = useRef(items)
+  itemsRef.current = items
 
   const updateAdjustments = (id, side, patch) => {
+    let nextAdj = null
     setItems(prev => prev.map(it => {
       if (it.id !== id) return it
       const cur = it[side] || {}
-      const nextAdj = { ...(cur.adjustments || DEFAULT_ADJUSTMENTS), ...patch }
+      nextAdj = { ...(cur.adjustments || DEFAULT_ADJUSTMENTS), ...patch }
       return { ...it, [side]: { ...cur, adjustments: nextAdj } }
     }))
 
     const key = `${id}:${side}`
     clearTimeout(adjustTimers.current[key])
     adjustTimers.current[key] = setTimeout(async () => {
-      // read latest state via functional access pattern by storing ref
-      let base = null
-      let adj = null
-      setItems(prev => {
-        const it = prev.find(x => x.id === id)
-        if (it && it[side]) {
-          base = it[side].processedBase || it[side].processed || it[side].src
-          adj = it[side].adjustments || DEFAULT_ADJUSTMENTS
-        }
-        return prev
-      })
-      if (!base || !adj) return
+      const it = itemsRef.current.find(x => x.id === id)
+      const sideData = it?.[side]
+      const base = sideData?.processedBase || sideData?.processed || sideData?.src
+      const adj = sideData?.adjustments || nextAdj || DEFAULT_ADJUSTMENTS
+      if (!base) return
       try {
         const out = await applyAdjustments(base, adj)
-        setItems(prev => prev.map(it => {
-          if (it.id !== id) return it
-          // only apply if adjustments still match
-          const curAdj = it[side]?.adjustments || DEFAULT_ADJUSTMENTS
+        setItems(prev => prev.map(curIt => {
+          if (curIt.id !== id) return curIt
+          const curAdj = curIt[side]?.adjustments || DEFAULT_ADJUSTMENTS
           const same = curAdj.brightness === adj.brightness && curAdj.contrast === adj.contrast && curAdj.saturate === adj.saturate && curAdj.sharpness === adj.sharpness
-          if (!same) return it
-          return { ...it, [side]: { ...it[side], processed: out.dataUrl, width: out.width, height: out.height } }
+          if (!same) return curIt
+          return { ...curIt, [side]: { ...curIt[side], processed: out.dataUrl, width: out.width, height: out.height } }
         }))
       } catch (_) {
         // ignore adjustment failure
       }
-    }, 120)
+    }, 80)
   }
 
   const openManualCrop = (id, side) => {
