@@ -23,7 +23,7 @@ function getWorker() {
   return worker
 }
 
-export function detectInWorker(srcImageData, targetRatio, timeoutMs = 45000) {
+export function detectInWorker(srcImageData, targetRatio, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     const w = getWorker()
     const id = ++seq
