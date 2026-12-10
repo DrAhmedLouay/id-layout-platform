@@ -22,7 +22,7 @@ function solveHomography(src, dst) {
     A.push([0, 0, 0, xs, ys, 1, -yd * xs, -yd * ys]); B.push(yd)
   }
   const n = 8
-  const M = A.map((row, i) => row.concat([b[i]]))
+  const M = A.map((row, i) => row.concat([B[i]]))
   for (let col = 0; col < n; col++) {
     let pivot = col
     for (let r = col + 1; r < n; r++) if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r
