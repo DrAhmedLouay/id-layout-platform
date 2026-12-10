@@ -30,32 +30,51 @@ function detectAndWarp(srcBuf, w, h, targetRatio) {
 
   // scale quad back to original coords
   const sQuad = quad.map(p => ({ x: p.x / scale, y: p.y / scale }))
-  const [tl, tr, br, bl] = orderPoints(sQuad)
+  let [tl, tr, br, bl] = orderPoints(sQuad)
 
-  let widthA = dist(br, bl)
-  let widthB = dist(tr, tl)
-  let maxW = Math.round(Math.max(widthA, widthB))
-  let heightA = dist(tr, br)
-  let heightB = dist(tl, bl)
-  let maxH = Math.round(Math.max(heightA, heightB))
+  const widthA = dist(br, bl)
+  const widthB = dist(tr, tl)
+  const maxWRaw = Math.max(widthA, widthB)
+  const heightA = dist(tr, br)
+  const heightB = dist(tl, bl)
+  const maxHRaw = Math.max(heightA, heightB)
 
-  if (maxW < 80 || maxH < 50) {
+  if (maxWRaw < 80 || maxHRaw < 50) {
     return { buffer: src.buffer, width: w, height: h, detected: false }
   }
 
-  // normalize orientation to landscape-ish based on targetRatio
-  if (maxW < maxH) {
-    const tmp = maxW; maxW = maxH; maxH = tmp
+  // Determine orientation and enforce exact target aspect ratio so output is parallel to placeholder.
+  const quadIsLandscape = maxWRaw >= maxHRaw
+  const targetIsLandscape = targetRatio >= 1
+  // If orientations mismatch, rotate the quad mapping by 90deg (swap corners)
+  if (quadIsLandscape !== targetIsLandscape) {
+    // rotate corner assignment: tl,tr,br,bl -> tr,br,bl,tl
+    [tl, tr, br, bl] = [tr, br, bl, tl]
   }
-  const ratio = maxW / maxH
-  if (Math.abs(ratio - targetRatio) < 0.45) {
-    maxH = Math.round(maxW / targetRatio)
-  }
-  maxW = Math.min(maxW, 2000)
-  maxH = Math.min(maxH, 2000)
 
-  const out = warpPerspective(src, w, h, [tl, tr, br, bl], maxW, maxH)
-  return { buffer: out.buffer, width: maxW, height: maxH, detected: true }
+  // compute output size: use longer detected side as base, force exact ratio
+  const baseW = Math.max(maxWRaw, maxHRaw)
+  let outW, outH
+  if (targetIsLandscape) {
+    outW = Math.round(baseW)
+    outH = Math.round(outW / targetRatio)
+  } else {
+    outH = Math.round(baseW)
+    outW = Math.round(outH * targetRatio)
+  }
+  outW = clamp(outW, 200, 2200)
+  outH = clamp(outH, 120, 2200)
+  // re-snap exact ratio after clamp
+  if (targetIsLandscape) outH = Math.max(120, Math.round(outW / targetRatio))
+  else outW = Math.max(120, Math.round(outH * targetRatio))
+
+  // small inset to remove background edge bleed
+  const inset = Math.max(1, Math.round(Math.min(outW, outH) * 0.008))
+  const srcQuad = insetQuad([tl, tr, br, bl], w, h, 0.004)
+
+  const out = warpPerspective(src, w, h, srcQuad, outW, outH)
+  const enhanced = enhance(out, outW, outH)
+  return { buffer: enhanced.buffer, width: outW, height: outH, detected: true }
 }
 
 function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y) }
@@ -486,6 +505,51 @@ function cropRect(src, sw, sh, quad, outW, outH) {
       const sx = minX + (x / outW) * cw
       bilinear(src, sw, sh, sx, sy, out, (y * outW + x) * 4)
     }
+  }
+  return out
+}
+
+function insetQuad(quad, w, h, frac) {
+  // Move each corner slightly toward centroid to trim edge/background.
+  const cx = quad.reduce((s,p)=>s+p.x,0)/4
+  const cy = quad.reduce((s,p)=>s+p.y,0)/4
+  return quad.map(p => ({
+    x: clamp(p.x + (cx - p.x) * frac, 0, w - 1),
+    y: clamp(p.y + (cy - p.y) * frac, 0, h - 1),
+  }))
+}
+
+function enhance(rgba, w, h) {
+  // Mild contrast + white-balance stretch to make ID readable without heavy distortion.
+  const n = w * h
+  // sample histogram per channel
+  const histR = new Uint32Array(256), histG = new Uint32Array(256), histB = new Uint32Array(256)
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    histR[rgba[p]]++; histG[rgba[p+1]]++; histB[rgba[p+2]]++
+  }
+  const clip = Math.floor(n * 0.01)
+  const loHi = (hist) => {
+    let cum = 0, lo = 0, hi = 255
+    for (let i = 0; i < 256; i++) { cum += hist[i]; if (cum > clip) { lo = i; break } }
+    cum = 0
+    for (let i = 255; i >= 0; i--) { cum += hist[i]; if (cum > clip) { hi = i; break } }
+    if (hi <= lo) { lo = 0; hi = 255 }
+    return [lo, hi]
+  }
+  const [rLo,rHi] = loHi(histR), [gLo,gHi] = loHi(histG), [bLo,bHi] = loHi(histB)
+  const mapCh = (v, lo, hi) => {
+    const t = (v - lo) * 255 / (hi - lo)
+    // slight contrast S-curve
+    const n = clamp(t, 0, 255) / 255
+    const s = n + (n - 0.5) * 0.18
+    return clamp(Math.round(clamp(s,0,1) * 255), 0, 255)
+  }
+  const out = new Uint8ClampedArray(rgba.length)
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    out[p] = mapCh(rgba[p], rLo, rHi)
+    out[p+1] = mapCh(rgba[p+1], gLo, gHi)
+    out[p+2] = mapCh(rgba[p+2], bLo, bHi)
+    out[p+3] = 255
   }
   return out
 }
