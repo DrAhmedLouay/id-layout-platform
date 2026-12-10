@@ -3,7 +3,7 @@ import {
   Upload, Download, Trash2, RotateCw, ScanLine, Plus, Printer,
   CreditCard, Settings2, ImagePlus, Loader2, CheckCircle2, AlertCircle
 } from 'lucide-react'
-import { detectAndWarp, readFileAsDataUrl, rotateDataUrl, loadOpenCv } from './lib/image'
+import { detectAndWarp, readFileAsDataUrl, rotateDataUrl } from './lib/image'
 import { A4, PRESETS, computeLayout, defaultSettings, getCardSizeMm } from './lib/layout'
 import { exportPdf } from './lib/exportPdf'
 
@@ -26,7 +26,6 @@ function newItem(name = 'وثيقة') {
 export default function App() {
   const [items, setItems] = useState([newItem('وثيقة 1')])
   const [settings, setSettings] = useState(defaultSettings())
-  const [cvStatus, setCvStatus] = useState('idle') // idle | loading | ready | error
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(null)
 
@@ -37,22 +36,6 @@ export default function App() {
     setNotice({ type, text })
     setTimeout(() => setNotice(null), 3500)
   }
-
-  const ensureCv = useCallback(async () => {
-    if (cvStatus === 'ready') return true
-    if (cvStatus === 'loading') return false
-    setCvStatus('loading')
-    try {
-      await loadOpenCv()
-      setCvStatus('ready')
-      return true
-    } catch (e) {
-      setCvStatus('error')
-      return false
-    }
-  }, [cvStatus])
-
-  // OpenCV is loaded on demand when the first image is processed to avoid freezing the page.
 
   const updateItem = (id, patch) => {
     setItems(prev => prev.map(it => it.id === id ? { ...it, ...patch } : it))
@@ -190,7 +173,7 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <StatusPill status={cvStatus} />
+            <span className="no-print text-xs px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700">استخراج تلقائي (محلي)</span>
             <button onClick={onPrint} className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm">
               <Printer size={16} /> طباعة
             </button>
@@ -274,17 +257,6 @@ export default function App() {
       </div>
     </div>
   )
-}
-
-function StatusPill({ status }) {
-  const map = {
-    idle: { text: 'OpenCV: غير محمّل', cls: 'bg-slate-100 text-slate-600' },
-    loading: { text: 'جارٍ تحميل OpenCV...', cls: 'bg-amber-100 text-amber-700' },
-    ready: { text: 'OpenCV جاهز', cls: 'bg-emerald-100 text-emerald-700' },
-    error: { text: 'OpenCV غير متاح (وضع احتياطي)', cls: 'bg-rose-100 text-rose-700' },
-  }
-  const s = map[status] || map.idle
-  return <span className={`no-print text-xs px-2.5 py-1 rounded-full ${s.cls}`}>{s.text}</span>
 }
 
 function SettingsPanel({ settings, setSettings, applyPreset }) {
