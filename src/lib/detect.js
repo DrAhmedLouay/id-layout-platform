@@ -4,7 +4,7 @@ const pending = new Map()
 
 function getWorker() {
   if (worker) return worker
-  worker = new Worker(new URL('./detect.worker.js', import.meta.url))
+  worker = new Worker(new URL('./detect.worker.js', import.meta.url), { type: 'module' })
   worker.onmessage = (e) => {
     const { id, ok, error, buffer, width, height, detected } = e.data
     const p = pending.get(id)
@@ -23,7 +23,7 @@ function getWorker() {
   return worker
 }
 
-export function detectInWorker(srcImageData, targetRatio, timeoutMs = 60000) {
+export function detectInWorker(srcImageData, targetRatio, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     const w = getWorker()
     const id = ++seq
