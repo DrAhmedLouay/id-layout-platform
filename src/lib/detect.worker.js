@@ -1,5 +1,5 @@
-/* Worker: detect ID card quad and perspective-warp.
-   Tries OpenCV (robust) then falls back to pure-JS detector.
+/* Classic worker: detect card/document quad and perspective-warp using OpenCV.js.
+   Falls back to pure-JS detector if OpenCV unavailable.
    Protocol in:  {id, src(ArrayBuffer RGBA), width, height, targetRatio}
    Protocol out: {id, ok, buffer, width, height, detected} */
 
@@ -8,32 +8,32 @@ let cvReady = null;
 function loadCv() {
   if (self.cv && self.cv.Mat) return Promise.resolve(self.cv);
   if (cvReady) return cvReady;
-  cvReady = (async () => {
-    const base = 'https://docs.opencv.org/4.10.0/';
-    if (!self.cv || !self.cv.Mat) {
-      const resp = await fetch(base + 'opencv.js');
-      if (!resp.ok) throw new Error('opencv.js fetch failed');
-      const code = await resp.text();
-      // help emscripten locate wasm when evaluated from blob/module context
-      self.Module = {
-        locateFile: (path) => (path.endsWith('.wasm') ? base + path : path),
-      };
-      (0, eval)(code); // indirect eval in global scope
-    }
-    const cv = self.cv;
-    if (!cv) throw new Error('cv missing');
-    if (cv.Mat) return cv;
-    await new Promise((resolve, reject) => {
-      const prev = cv.onRuntimeInitialized;
-      cv.onRuntimeInitialized = () => { try { if (typeof prev === 'function') prev(); } catch (_) {} resolve(); };
-      let n = 0;
-      const t = setInterval(() => {
-        if (self.cv && self.cv.Mat) { clearInterval(t); resolve(); }
-        if (++n > 300) { clearInterval(t); reject(new Error('cv init timeout')); }
-      }, 100);
-    });
-    return self.cv;
-  })().catch((e) => { cvReady = null; throw e; });
+  cvReady = new Promise((resolve, reject) => {
+    const urls = [
+      'https://docs.opencv.org/4.10.0/opencv.js',
+      'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
+    ];
+    let idx = 0;
+    const tryNext = () => {
+      if (idx >= urls.length) { reject(new Error('OpenCV load failed')); return; }
+      const url = urls[idx++];
+      try {
+        self.Module = {
+          locateFile: (path) => path.endsWith('.wasm') ? url.replace(/opencv\.js$/, path) : path,
+          onRuntimeInitialized: () => { if (self.cv && self.cv.Mat) resolve(self.cv); },
+        };
+        self.importScripts(url);
+        if (self.cv && self.cv.Mat) { resolve(self.cv); return; }
+        const t = setInterval(() => {
+          if (self.cv && self.cv.Mat) { clearInterval(t); resolve(self.cv); }
+        }, 100);
+        setTimeout(() => { clearInterval(t); if (!(self.cv && self.cv.Mat)) tryNext(); }, 45000);
+      } catch (e) {
+        tryNext();
+      }
+    };
+    tryNext();
+  }).catch((e) => { cvReady = null; throw e; });
   return cvReady;
 }
 
@@ -47,7 +47,6 @@ self.onmessage = async (e) => {
       self.postMessage({ id, ok: true, ...res }, [res.buffer]);
       return;
     }
-    // fallback to pure JS
     const js = detectAndWarpJS(src, width, height, ratio);
     self.postMessage({ id, ok: true, ...js }, [js.buffer]);
   } catch (err) {
@@ -55,12 +54,12 @@ self.onmessage = async (e) => {
       const js = detectAndWarpJS(src, width, height, ratio);
       self.postMessage({ id, ok: true, ...js }, [js.buffer]);
     } catch (err2) {
-      self.postMessage({ id, ok: false, error: String((err2 && err2.message) || err2) });
+      const buf = (src instanceof ArrayBuffer) ? src : new Uint8ClampedArray(src).buffer;
+      self.postMessage({ id, ok: true, buffer: buf, width, height, detected: false });
     }
   }
 };
 
-/* ---------------- OpenCV path ---------------- */
 function orderPoints(pts) {
   const sortedBySum = [...pts].sort((a, b) => (a.x + a.y) - (b.x + b.y));
   const tl = sortedBySum[0];
@@ -83,19 +82,17 @@ function detectWithCv(cv, srcBuf, w, h, targetRatio) {
   let hierarchy = new cv.Mat();
   let resized = new cv.Mat();
   try {
-    const maxDim = 1200;
+    const maxDim = 1400;
     const scale = Math.min(1, maxDim / Math.max(src.cols, src.rows));
     cv.resize(src, resized, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
 
     cv.cvtColor(resized, gray, cv.COLOR_RGBA2GRAY);
-    // contrast normalize
     try {
       const clahe = new cv.CLAHE(2.0, new cv.Size(8, 8));
       clahe.apply(gray, gray);
       clahe.delete();
-    } catch (_) {
-      cv.equalizeHist(gray, gray);
-    }
+    } catch (_) { try { cv.equalizeHist(gray, gray); } catch (__) {} }
+
     cv.bilateralFilter(gray, blurred, 9, 75, 75);
 
     const meanVal = cv.mean(blurred)[0];
@@ -114,47 +111,46 @@ function detectWithCv(cv, srcBuf, w, h, targetRatio) {
     let bestQuad = null;
     let maxScore = 0;
     const targetAspect = targetRatio >= 1 ? targetRatio : 1 / targetRatio;
-    const ratioTol = 0.35;
+    const ratioTol = 0.45;
 
     for (let i = 0; i < contours.size(); i++) {
       const cnt = contours.get(i);
       const area = cv.contourArea(cnt);
-      if (area < imgArea * 0.06 || area > imgArea * 0.98) { cnt.delete(); continue; }
+      if (area < imgArea * 0.05 || area > imgArea * 0.985) { cnt.delete(); continue; }
       const peri = cv.arcLength(cnt, true);
-      const approx = new cv.Mat();
-      cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
-      if (approx.rows === 4 && cv.isContourConvex(approx)) {
-        const pts = [];
-        for (let j = 0; j < 4; j++) {
-          pts.push({ x: approx.data32S[j * 2] / scale, y: approx.data32S[j * 2 + 1] / scale });
+      const epsFactors = [0.015, 0.02, 0.03, 0.04];
+      for (let ei = 0; ei < epsFactors.length; ei++) {
+        const approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, epsFactors[ei] * peri, true);
+        if (approx.rows === 4 && cv.isContourConvex(approx)) {
+          const pts = [];
+          for (let j = 0; j < 4; j++) pts.push({ x: approx.data32S[j * 2] / scale, y: approx.data32S[j * 2 + 1] / scale });
+          const [tl, tr, br, bl] = orderPoints(pts);
+          const widthTop = getDistance(tl, tr);
+          const widthBottom = getDistance(bl, br);
+          const heightLeft = getDistance(tl, bl);
+          const heightRight = getDistance(tr, br);
+          const avgW = (widthTop + widthBottom) / 2;
+          const avgH = (heightLeft + heightRight) / 2;
+          if (avgW < 40 || avgH < 40) { approx.delete(); continue; }
+          const aspect = Math.max(avgW, avgH) / Math.min(avgW, avgH);
+          const aspectDiff = Math.abs(aspect - targetAspect);
+          if (aspectDiff <= ratioTol) {
+            const rectArea = avgW * avgH;
+            const rectangularity = Math.min(1, (area / (scale * scale)) / Math.max(1, rectArea));
+            const score = (area / imgArea) * 0.55 + (1 - Math.min(1, aspectDiff / targetAspect)) * 0.25 + rectangularity * 0.2;
+            if (score > maxScore) { maxScore = score; bestQuad = [tl, tr, br, bl]; }
+          }
         }
-        const [tl, tr, br, bl] = orderPoints(pts);
-        const widthTop = getDistance(tl, tr);
-        const widthBottom = getDistance(bl, br);
-        const heightLeft = getDistance(tl, bl);
-        const heightRight = getDistance(tr, br);
-        const avgW = (widthTop + widthBottom) / 2;
-        const avgH = (heightLeft + heightRight) / 2;
-        if (avgW < 40 || avgH < 40) { approx.delete(); cnt.delete(); continue; }
-        const aspect = Math.max(avgW, avgH) / Math.min(avgW, avgH);
-        const aspectDiff = Math.abs(aspect - targetAspect);
-        if (aspectDiff <= ratioTol) {
-          // rectangularity
-          const rectArea = avgW * avgH;
-          const rectangularity = Math.min(1, (area / (scale*scale)) / Math.max(1, rectArea));
-          const score = (area / imgArea) * 0.55 + (1 - aspectDiff / targetAspect) * 0.25 + rectangularity * 0.2;
-          if (score > maxScore) { maxScore = score; bestQuad = [tl, tr, br, bl]; }
-        }
+        approx.delete();
       }
-      approx.delete();
       cnt.delete();
     }
 
     if (!bestQuad) {
-      return { buffer: srcArr.buffer, width: w, height: h, detected: false };
+      return { buffer: srcArr.buffer.slice(0), width: w, height: h, detected: false };
     }
 
-    // Warp to exact target aspect, axis-aligned
     const [tl, tr, br, bl] = bestQuad;
     const quadW = (getDistance(tl, tr) + getDistance(bl, br)) / 2;
     const quadH = (getDistance(tl, bl) + getDistance(tr, br)) / 2;
@@ -162,23 +158,20 @@ function detectWithCv(cv, srcBuf, w, h, targetRatio) {
     const quadIsLandscape = quadW >= quadH;
 
     let srcPtsOrdered = [tl, tr, br, bl];
-    // rotate corner mapping so orientation matches target
     if (quadIsLandscape !== targetIsLandscape) {
       srcPtsOrdered = [tr, br, bl, tl];
     }
 
-    // compute output size (high res, exact aspect)
     let outW, outH;
     const base = Math.max(quadW, quadH);
     if (targetIsLandscape) { outW = Math.round(base); outH = Math.round(outW / targetRatio); }
     else { outH = Math.round(base); outW = Math.round(outH * targetRatio); }
-    outW = Math.max(600, Math.min(2600, outW));
-    outH = Math.max(380, Math.min(2600, outH));
-    if (targetIsLandscape) outH = Math.max(380, Math.round(outW / targetRatio));
-    else outW = Math.max(380, Math.round(outH * targetRatio));
+    outW = Math.max(700, Math.min(2600, outW));
+    outH = Math.max(440, Math.min(2600, outH));
+    if (targetIsLandscape) outH = Math.max(440, Math.round(outW / targetRatio));
+    else outW = Math.max(440, Math.round(outH * targetRatio));
 
-    // small inset to trim shadow/border
-    const inset = 0.008;
+    const inset = 0.006;
     const cx = (srcPtsOrdered[0].x + srcPtsOrdered[1].x + srcPtsOrdered[2].x + srcPtsOrdered[3].x) / 4;
     const cy = (srcPtsOrdered[0].y + srcPtsOrdered[1].y + srcPtsOrdered[2].y + srcPtsOrdered[3].y) / 4;
     const insetPts = srcPtsOrdered.map(p => ({
@@ -192,12 +185,11 @@ function detectWithCv(cv, srcBuf, w, h, targetRatio) {
       insetPts[2].x, insetPts[2].y,
       insetPts[3].x, insetPts[3].y,
     ]);
-    const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0,0, outW,0, outW,outH, 0,outH]);
+    const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, outW, 0, outW, outH, 0, outH]);
     const M = cv.getPerspectiveTransform(srcTri, dstTri);
     let warped = new cv.Mat();
     cv.warpPerspective(src, warped, M, new cv.Size(outW, outH), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
 
-    // mild enhancement (normalize contrast)
     try {
       let rgb = new cv.Mat();
       cv.cvtColor(warped, rgb, cv.COLOR_RGBA2RGB);
@@ -605,6 +597,7 @@ function pickBestQuad(points) {
         }
   return best ? orderPoints(best) : extremeQuad(points)
 }
+
 
 function solveHomography(src, dst) {
   // src, dst: arrays of 4 {x,y}, map src -> dst

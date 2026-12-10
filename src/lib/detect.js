@@ -4,7 +4,7 @@ const pending = new Map()
 
 function getWorker() {
   if (worker) return worker
-  worker = new Worker(new URL('./detect.worker.js', import.meta.url), { type: 'module' })
+  worker = new Worker(new URL('./detect.worker.js', import.meta.url))
   worker.onmessage = (e) => {
     const { id, ok, error, buffer, width, height, detected } = e.data
     const p = pending.get(id)
