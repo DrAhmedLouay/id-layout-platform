@@ -67,8 +67,10 @@ export async function exportPdf(items, settings) {
     let yTop = pageH - mmToPt(margin)
     for (let i = 0; i < pageItems.length; i++) {
       const item = pageItems[i]
-      const y = yTop - mmToPt(cardH)
-      const xFront = mmToPt(margin)
+      const dx = mmToPt(Number(item.dxMm) || 0)
+      const dy = mmToPt(Number(item.dyMm) || 0)
+      const y = yTop - mmToPt(cardH) + dy
+      const xFront = mmToPt(margin) + dx
       const frontImg = await getEmbedded(item.front?.processed)
 
       if (frontImg) {
@@ -79,7 +81,7 @@ export async function exportPdf(items, settings) {
       if (settings.showCutMarks) drawCutRect(page, xFront, y, cardW, cardH)
 
       if (sides === 2) {
-        const xBack = mmToPt(margin) + mmToPt(cardW) + mmToPt(gap)
+        const xBack = mmToPt(margin) + mmToPt(cardW) + mmToPt(gap) + dx
         const backImg = await getEmbedded(item.back?.processed)
         if (backImg) {
           page.drawImage(backImg, { x: xBack, y, width: mmToPt(cardW), height: mmToPt(cardH) })
@@ -89,7 +91,7 @@ export async function exportPdf(items, settings) {
         if (settings.showCutMarks) drawCutRect(page, xBack, y, cardW, cardH)
       }
 
-      yTop = y - mmToPt(gap)
+      yTop = yTop - mmToPt(cardH) - mmToPt(gap)
     }
   }
 

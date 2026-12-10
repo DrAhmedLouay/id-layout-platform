@@ -22,6 +22,8 @@ function newItem(name = 'وثيقة') {
     name,
     front: emptySide(),
     back: emptySide(),
+    dxMm: 0,
+    dyMm: 0,
   }
 }
 
@@ -121,6 +123,28 @@ export default function App() {
       return next
     })
   }
+
+  const moveItemTo = (id, targetIndex) => {
+    setItems(prev => {
+      const idx = prev.findIndex(it => it.id === id)
+      if (idx < 0) return prev
+      const j = Math.max(0, Math.min(prev.length - 1, targetIndex))
+      if (j === idx) return prev
+      const next = [...prev]
+      const [m] = next.splice(idx, 1)
+      next.splice(j, 0, m)
+      return next
+    })
+  }
+
+  const nudgeItem = (id, dx, dy) => {
+    updateItem(id, {
+      dxMm: (items.find(x => x.id === id)?.dxMm || 0) + dx,
+      dyMm: (items.find(x => x.id === id)?.dyMm || 0) + dy,
+    })
+  }
+
+  const resetItemPos = (id) => updateItem(id, { dxMm: 0, dyMm: 0 })
 
   const rotateSide = async (id, side) => {
     const it = items.find(x => x.id === id)
@@ -281,6 +305,9 @@ export default function App() {
                   onFile={handleFile}
                   onRemove={removeItem}
                   onMove={moveItem}
+                  onMoveTo={moveItemTo}
+                  onNudge={nudgeItem}
+                  onResetPos={resetItemPos}
                   onRotate={rotateSide}
                   onReprocess={reprocessSide}
                   onManualCrop={openManualCrop}
@@ -378,7 +405,7 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
   )
 }
 
-function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onRotate, onReprocess, onManualCrop, onRename }) {
+function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveTo, onNudge, onResetPos, onRotate, onReprocess, onManualCrop, onRename }) {
   return (
     <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
       <div className="flex items-center justify-between gap-2 mb-2">
@@ -398,6 +425,17 @@ function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onRotat
       <div className={sides === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
         <SideSlot label={sides === 1 ? "صورة الوثيقة" : "الوجه الأمامي"} side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
         {sides === 2 && <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+        <span>الموضع:</span>
+        <select value={index} onChange={(e) => onMoveTo(item.id, Number(e.target.value))} className="border border-slate-200 rounded px-1.5 py-1 bg-white">
+          {Array.from({ length: total }, (_, i) => <option key={i} value={i}>موقع {i + 1}</option>)}
+        </select>
+        <button onClick={() => onNudge(item.id, 0, 2)} className="px-1.5 py-1 border border-slate-200 rounded bg-white">أعلى</button>
+        <button onClick={() => onNudge(item.id, 0, -2)} className="px-1.5 py-1 border border-slate-200 rounded bg-white">أسفل</button>
+        <button onClick={() => onNudge(item.id, -2, 0)} className="px-1.5 py-1 border border-slate-200 rounded bg-white">يمين</button>
+        <button onClick={() => onNudge(item.id, 2, 0)} className="px-1.5 py-1 border border-slate-200 rounded bg-white">يسار</button>
+        <button onClick={() => onResetPos(item.id)} className="px-1.5 py-1 border border-slate-200 rounded bg-white text-slate-500">إرجاع</button>
       </div>
     </div>
   )
@@ -489,7 +527,7 @@ function A4Page({ pageIndex, items, layout, settings }) {
         <div className="absolute top-2 left-3 text-[9px] text-slate-300 no-print">A4 • صفحة {pageIndex + 1}</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: mm(gap) }}>
           {items.map((item) => (
-            <div key={item.id} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start' }}>
+            <div key={item.id} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start', transform: `translate(${mm(item.dxMm || 0)}, ${mm(-(item.dyMm || 0))})` }}>
               <CardSlot img={item.front?.processed} w={cardW} h={cardH} label={settings.showLabels ? (sides === 1 ? item.name : `${item.name} - أمامي`) : null} showCut={settings.showCutMarks} />
               {sides === 2 && <CardSlot img={item.back?.processed} w={cardW} h={cardH} label={settings.showLabels ? `${item.name} - خلفي` : null} showCut={settings.showCutMarks} />}
             </div>

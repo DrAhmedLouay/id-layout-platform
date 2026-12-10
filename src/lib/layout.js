@@ -2,8 +2,8 @@ export const A4 = { widthMm: 210, heightMm: 297 }
 
 export const PRESETS = {
   national_id: { label: 'البطاقة الوطنية الموحدة (العراق)', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
-  engineers_union_id: { label: 'هوية نقابة المهندسين العراقية', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
-  badge_id: { label: 'باج او هوية تعريفية', widthMm: 54, heightMm: 85.6, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
+  engineers_union_id: { label: 'هوية نقابة المهندسين العراقية', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-engineers-id.png` },
+  badge_id: { label: 'باج او هوية تعريفية', widthMm: 54, heightMm: 85.6, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-badge.jpg` },
   residence_card: { label: 'بطاقة سكن', widthMm: 85.6, heightMm: 54, sides: 2, icon: `${import.meta.env.BASE_URL}iraq-residence.jpg` },
   passport: { label: 'جواز السفر العراقي', widthMm: 176, heightMm: 250, sides: 1, icon: `${import.meta.env.BASE_URL}iraq-passport.png` },
   custom: { label: 'مخصص', widthMm: 85.6, heightMm: 54, sides: 2 },
