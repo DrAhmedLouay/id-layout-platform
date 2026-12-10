@@ -78,3 +78,49 @@ export function rotateDataUrl(dataUrl, degrees) {
     }
   })
 }
+
+export const DEFAULT_ADJUSTMENTS = { brightness: 100, contrast: 100, saturate: 100, sharpness: 0 }
+
+export async function applyAdjustments(dataUrl, adj = {}) {
+  const a = { ...DEFAULT_ADJUSTMENTS, ...adj }
+  const img = await loadImage(dataUrl)
+  const canvas = document.createElement('canvas')
+  canvas.width = img.width
+  canvas.height = img.height
+  const ctx = canvas.getContext('2d')
+  ctx.filter = `brightness(${a.brightness}%) contrast(${a.contrast}%) saturate(${a.saturate}%)`
+  ctx.drawImage(img, 0, 0)
+  ctx.filter = 'none'
+
+  const sharp = Math.max(0, Math.min(100, Number(a.sharpness) || 0))
+  if (sharp > 0) {
+    const amount = sharp / 100 // 0..1
+    const src = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    const out = ctx.createImageData(canvas.width, canvas.height)
+    const s = src.data, d = out.data
+    const w = canvas.width, h = canvas.height
+    // unsharp mask via simple sharpen kernel blended by amount
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        for (let c = 0; c < 3; c++) {
+          const center = s[i + c] * 5
+          const up = s[((y > 0 ? y - 1 : y) * w + x) * 4 + c]
+          const down = s[((y < h - 1 ? y + 1 : y) * w + x) * 4 + c]
+          const left = s[(y * w + (x > 0 ? x - 1 : x)) * 4 + c]
+          const right = s[(y * w + (x < w - 1 ? x + 1 : x)) * 4 + c]
+          const sharpened = center - up - down - left - right
+          d[i + c] = Math.max(0, Math.min(255, s[i + c] * (1 - amount) + sharpened * amount))
+        }
+        d[i + 3] = s[i + 3]
+      }
+    }
+    ctx.putImageData(out, 0, 0)
+  }
+
+  return {
+    dataUrl: canvas.toDataURL('image/jpeg', 0.95),
+    width: canvas.width,
+    height: canvas.height,
+  }
+}

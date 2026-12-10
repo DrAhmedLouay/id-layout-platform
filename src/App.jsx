@@ -3,7 +3,7 @@ import {
   Upload, Download, Trash2, RotateCw, ScanLine, Plus, Printer,
   CreditCard, Settings2, ImagePlus, Loader2, CheckCircle2, AlertCircle
 } from 'lucide-react'
-import { detectAndWarp, readFileAsDataUrl, rotateDataUrl, loadImage } from './lib/image'
+import { detectAndWarp, readFileAsDataUrl, rotateDataUrl, loadImage, applyAdjustments, DEFAULT_ADJUSTMENTS } from './lib/image'
 import { warpPerspectiveFromImageData } from './lib/warp'
 import ManualQuadCropper from './components/ManualQuadCropper.jsx'
 import { A4, PRESETS, computeLayout, defaultSettings, getCardSizeMm, presetDims } from './lib/layout'
@@ -13,7 +13,7 @@ let uid = 0
 const newId = () => `id_${Date.now()}_${uid++}`
 
 function emptySide() {
-  return { src: null, processed: null, name: null, detected: false, processing: false, error: null }
+  return { src: null, processed: null, processedBase: null, adjustments: { ...DEFAULT_ADJUSTMENTS }, name: null, detected: false, processing: false, error: null }
 }
 
 function newItem(name = 'وثيقة', preset = 'national_id') {
@@ -65,13 +65,14 @@ export default function App() {
   const handleFile = async (itemId, side, file) => {
     if (!file) return
     const src = await readFileAsDataUrl(file)
-    updateSide(itemId, side, { src, processed: null, name: file.name, detected: false, processing: true, error: null, quad: null })
+    updateSide(itemId, side, { src, processed: null, processedBase: null, adjustments: { ...DEFAULT_ADJUSTMENTS }, name: file.name, detected: false, processing: true, error: null, quad: null })
     try {
       const targetRatio = cardSize.w / cardSize.h
       const res = await detectAndWarp(src, { maxSide: 1800, targetRatio })
-      updateSide(itemId, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, quad: res.quad || null })
+      const base = res.dataUrl
+      updateSide(itemId, side, { processed: base, processedBase: base, width: res.width, height: res.height, detected: res.detected, processing: false, quad: res.quad || null })
     } catch (e) {
-      updateSide(itemId, side, { processed: src, processing: false, error: 'فشلت المعالجة التلقائية، تم استخدام الصورة الأصلية.' })
+      updateSide(itemId, side, { processed: src, processedBase: src, processing: false, error: 'فشلت المعالجة التلقائية، تم استخدام الصورة الأصلية.' })
     }
   }
 
@@ -101,7 +102,8 @@ export default function App() {
         const src = await readFileAsDataUrl(file)
         updateSide(itemId, side, { src, name: file.name, processing: true, error: null })
         const res = await detectAndWarp(src, { maxSide: 1800, targetRatio })
-        updateSide(itemId, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, name: file.name, src, quad: res.quad || null })
+        const base = res.dataUrl
+        updateSide(itemId, side, { processed: base, processedBase: base, width: res.width, height: res.height, detected: res.detected, processing: false, name: file.name, src, quad: res.quad || null, adjustments: { ...DEFAULT_ADJUSTMENTS } })
       } catch (e) {
         updateSide(itemId, side, { processing: false, error: 'فشل معالجة الصورة' })
       }
@@ -161,9 +163,11 @@ export default function App() {
 
   const rotateSide = async (id, side) => {
     const it = items.find(x => x.id === id)
-    if (!it || !it[side]?.processed) return
-    const r = await rotateDataUrl(it[side].processed, 90)
-    updateSide(id, side, { processed: r.dataUrl, width: r.width, height: r.height })
+    if (!it || !it[side]?.processedBase) return
+    const r = await rotateDataUrl(it[side].processedBase, 90)
+    const adj = it[side].adjustments || DEFAULT_ADJUSTMENTS
+    const out = await applyAdjustments(r.dataUrl, adj)
+    updateSide(id, side, { processedBase: r.dataUrl, processed: out.dataUrl, width: out.width, height: out.height })
   }
 
   const reprocessSide = async (id, side) => {
@@ -173,10 +177,20 @@ export default function App() {
     try {
       const targetRatio = cardSize.w / cardSize.h
       const res = await detectAndWarp(it[side].src, { maxSide: 1800, targetRatio })
-      updateSide(id, side, { processed: res.dataUrl, width: res.width, height: res.height, detected: res.detected, processing: false, quad: res.quad || null })
+      const base = res.dataUrl
+      updateSide(id, side, { processed: base, processedBase: base, width: res.width, height: res.height, detected: res.detected, processing: false, quad: res.quad || null, adjustments: { ...DEFAULT_ADJUSTMENTS } })
     } catch (e) {
       updateSide(id, side, { processing: false, error: 'فشلت إعادة المعالجة' })
     }
+  }
+
+  const updateAdjustments = async (id, side, patch) => {
+    const it = items.find(x => x.id === id)
+    if (!it || !it[side]?.processedBase) return
+    const nextAdj = { ...(it[side].adjustments || DEFAULT_ADJUSTMENTS), ...patch }
+    updateSide(id, side, { adjustments: nextAdj })
+    const out = await applyAdjustments(it[side].processedBase, nextAdj)
+    updateSide(id, side, { processed: out.dataUrl, width: out.width, height: out.height, adjustments: nextAdj })
   }
 
   const openManualCrop = (id, side) => {
@@ -206,8 +220,11 @@ export default function App() {
       outCanvas.height = warped.height
       const outCtx = outCanvas.getContext('2d')
       outCtx.putImageData(new ImageData(warped.data, warped.width, warped.height), 0, 0)
+      const dataUrl = outCanvas.toDataURL('image/jpeg', 0.96)
       updateSide(itemId, side, {
-        processed: outCanvas.toDataURL('image/jpeg', 0.96),
+        processed: dataUrl,
+        processedBase: dataUrl,
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
         width: warped.width,
         height: warped.height,
         detected: true,
@@ -393,6 +410,7 @@ export default function App() {
                   onManualCrop={openManualCrop}
                   onRename={(id, name) => updateItem(id, { name })}
                   onChangePreset={changeItemPreset}
+                  onAdjust={updateAdjustments}
                 />
               ))}
             </div>
@@ -490,7 +508,7 @@ function SettingsPanel({ settings, setSettings, applyPreset }) {
   )
 }
 
-function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveTo, onNudge, onResetPos, onRotate, onReprocess, onManualCrop, onRename, onChangePreset }) {
+function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveTo, onNudge, onResetPos, onRotate, onReprocess, onManualCrop, onRename, onChangePreset, onAdjust }) {
   return (
     <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
       <div className="flex items-center justify-between gap-2 mb-2">
@@ -520,8 +538,8 @@ function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveT
         </select>
       </div>
       <div className={sides === 1 ? "grid grid-cols-1 gap-2" : "grid grid-cols-2 gap-2"}>
-        <SideSlot label={sides === 1 ? "صورة الوثيقة" : "الوجه الأمامي"} side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />
-        {sides === 2 && <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} />}
+        <SideSlot label={sides === 1 ? "صورة الوثيقة" : "الوجه الأمامي"} side="front" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} onAdjust={onAdjust} />
+        {sides === 2 && <SideSlot label="الوجه الخلفي" side="back" item={item} onFile={onFile} onRotate={onRotate} onReprocess={onReprocess} onManualCrop={onManualCrop} onAdjust={onAdjust} />}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
         <span>الموضع:</span>
@@ -538,9 +556,11 @@ function ItemCard({ item, index, total, sides, onFile, onRemove, onMove, onMoveT
   )
 }
 
-function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCrop }) {
+function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCrop, onAdjust }) {
   const data = item[side]
   const inputRef = useRef(null)
+  const [showAdj, setShowAdj] = useState(false)
+  const adj = data.adjustments || DEFAULT_ADJUSTMENTS
   return (
     <div className="bg-white rounded-lg border border-slate-200 p-2">
       <div className="flex items-center justify-between mb-1">
@@ -553,6 +573,7 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
           )}
           {data.processed && (
             <>
+              <button onClick={() => setShowAdj(v => !v)} className="px-1.5 py-0.5 text-[10px] rounded border border-slate-200 text-slate-600 hover:bg-slate-50" title="تحسين الصورة">تحسين</button>
               <button onClick={() => onRotate(item.id, side)} className="p-1 text-slate-500 hover:text-slate-800" title="تدوير">
                 <RotateCw size={13} />
               </button>
@@ -593,6 +614,28 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
         )}
         {data.error && <span className="text-[10px] text-rose-600 inline-flex items-center gap-1"><AlertCircle size={11} /> {data.error}</span>}
       </div>
+
+      {showAdj && data.processedBase && (
+        <div className="mt-2 p-2 rounded border border-slate-200 bg-slate-50 space-y-1.5 text-[10px] text-slate-600">
+          <label className="flex items-center gap-2">سطوع
+            <input type="range" min="60" max="160" value={adj.brightness} onChange={(e)=>onAdjust(item.id, side, { brightness: Number(e.target.value) })} className="flex-1" />
+            <span className="w-7 text-left">{adj.brightness}</span>
+          </label>
+          <label className="flex items-center gap-2">تباين
+            <input type="range" min="60" max="180" value={adj.contrast} onChange={(e)=>onAdjust(item.id, side, { contrast: Number(e.target.value) })} className="flex-1" />
+            <span className="w-7 text-left">{adj.contrast}</span>
+          </label>
+          <label className="flex items-center gap-2">تشبع
+            <input type="range" min="0" max="180" value={adj.saturate} onChange={(e)=>onAdjust(item.id, side, { saturate: Number(e.target.value) })} className="flex-1" />
+            <span className="w-7 text-left">{adj.saturate}</span>
+          </label>
+          <label className="flex items-center gap-2">حدة
+            <input type="range" min="0" max="100" value={adj.sharpness} onChange={(e)=>onAdjust(item.id, side, { sharpness: Number(e.target.value) })} className="flex-1" />
+            <span className="w-7 text-left">{adj.sharpness}</span>
+          </label>
+          <button onClick={() => onAdjust(item.id, side, { ...DEFAULT_ADJUSTMENTS })} className="px-2 py-1 border border-slate-200 rounded bg-white">إرجاع الافتراضي</button>
+        </div>
+      )}
 
       <input
         ref={inputRef}
