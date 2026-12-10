@@ -1,7 +1,7 @@
 export const A4 = { widthMm: 210, heightMm: 297 }
 
 export const PRESETS = {
-  national_id: { label: 'البطاقة الوطنية الموحدة (العراق)', widthMm: 85.6, heightMm: 54, icon: '/iraq-id-card.png' },
+  national_id: { label: 'البطاقة الوطنية الموحدة (العراق)', widthMm: 85.6, heightMm: 54, icon: `${import.meta.env.BASE_URL}iraq-id-card.png` },
   id_card: { label: 'هوية (بطاقة)', widthMm: 85.6, heightMm: 54 },
   passport: { label: 'جواز سفر', widthMm: 125, heightMm: 88 },
   custom: { label: 'مخصص', widthMm: 85.6, heightMm: 54 },
