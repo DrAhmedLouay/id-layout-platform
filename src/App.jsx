@@ -450,8 +450,8 @@ function SideSlot({ label, side, item, onFile, onRotate, onReprocess, onManualCr
         <span className="text-[11px] text-slate-500">{label}</span>
         <div className="flex items-center gap-1">
           {data.src && (
-            <button onClick={() => onManualCrop(item.id, side)} className="px-1.5 py-0.5 text-[10px] rounded border border-cyan-200 text-cyan-700 hover:bg-cyan-50" title="تحديد الزوايا يدوياً">
-              زوايا
+            <button onClick={() => onManualCrop(item.id, side)} className="px-1.5 py-0.5 text-[10px] rounded border border-cyan-200 text-cyan-700 hover:bg-cyan-50" title="تعديل يدوي للزوايا">
+              تعديل يدوي
             </button>
           )}
           {data.processed && (
