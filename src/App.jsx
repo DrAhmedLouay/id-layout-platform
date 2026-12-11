@@ -287,6 +287,20 @@ export default function App() {
     }
   }
 
+  const onExportDocx = async () => {
+    setBusy(true)
+    try {
+      const { exportDocx } = await import('./lib/exportDocx')
+      await exportDocx(items, settings, annotations)
+      showNotice('ok', 'تم تصدير Word')
+    } catch (e) {
+      console.error(e)
+      showNotice('err', 'فشل تصدير Word')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const onPrint = () => window.print()
 
   const addAnnotation = () => {
@@ -325,7 +339,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-800">
+    <div className="min-h-screen bg-slate-100 text-slate-800 print-root">
       {manual && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="max-w-5xl w-full">
@@ -359,6 +373,10 @@ export default function App() {
               {busy ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
               تصدير PDF
             </button>
+            <button onClick={onExportDocx} disabled={busy} className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium disabled:opacity-50">
+              {busy ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
+              تصدير Word
+            </button>
           </div>
         </div>
       </header>
@@ -369,7 +387,7 @@ export default function App() {
         </div>
       )}
 
-      <div className="max-w-[1600px] mx-auto p-3 sm:p-4 grid grid-cols-1 xl:grid-cols-[440px_minmax(0,1fr)] gap-4 items-start">
+      <div className="print-main max-w-[1600px] mx-auto p-3 sm:p-4 grid grid-cols-1 xl:grid-cols-[440px_minmax(0,1fr)] gap-4 items-start">
         {/* Left panel: controls + items */}
         <div className="no-print space-y-4 xl:sticky xl:top-[76px] xl:max-h-[calc(100vh-92px)] xl:overflow-y-auto xl:pr-1">
           <SettingsPanel settings={settings} setSettings={setSettings} applyPreset={applyPreset} />
@@ -449,7 +467,7 @@ export default function App() {
         </div>
 
         {/* Right: A4 preview */}
-        <div className="space-y-4">
+        <div className="print-right space-y-4">
           <div className="no-print flex flex-col sm:flex-row sm:items-center justify-between gap-1">
             <div className="text-sm text-slate-600">
               معاينة A4 — {layout.pages.length} صفحة • {items.length} وثيقة • {sides === 1 ? 'وجه واحد لكل وثيقة' : 'كل صف = أمامي + خلفي'}
@@ -459,7 +477,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="space-y-6 overflow-x-auto pb-8 -mx-1 px-1">
+          <div className="print-pages space-y-6 overflow-x-auto pb-8 -mx-1 px-1">
             {layout.pages.map((page, pIdx) => (
               <A4Page
                 key={pIdx}
@@ -685,7 +703,7 @@ function A4Page({ pageIndex, page, layout, settings, annotations, onAnnPointerDo
   const rows = page?.rows || []
 
   return (
-    <div className="flex justify-center min-w-max sm:min-w-0">
+    <div className="print-page-wrap flex justify-center min-w-max sm:min-w-0">
       <div
         className="print-area bg-white shadow-lg relative"
         style={{
@@ -694,12 +712,11 @@ function A4Page({ pageIndex, page, layout, settings, annotations, onAnnPointerDo
           height: mm(A4.heightMm),
           padding: mm(margin),
           boxSizing: 'border-box',
-          breakAfter: 'page',
           overflow: 'hidden',
         }}
       >
         <div className="absolute top-2 left-3 text-[9px] text-slate-300 no-print">A4 • صفحة {pageIndex + 1}</div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: mm(gap), position: 'relative' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: mm(gap), position: 'relative', minHeight: mm(A4.heightMm - margin*2), width: '100%' }}>
           {rows.map((row, ri) => (
             <div key={ri} style={{ display: 'flex', gap: mm(gap), alignItems: 'flex-start', minHeight: mm(row.h) }}>
               {row.items.map((item) => (
