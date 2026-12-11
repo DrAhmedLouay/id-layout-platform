@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Upload, Download, Trash2, RotateCw, ScanLine, Plus, Printer,
-  CreditCard, Settings2, ImagePlus, Loader2, CheckCircle2, AlertCircle
+  CreditCard, Settings2, ImagePlus, Loader2, CheckCircle2, AlertCircle, Save, FolderOpen
 } from 'lucide-react'
 import { detectAndWarp, readFileAsDataUrl, rotateDataUrl, loadImage, applyAdjustments, DEFAULT_ADJUSTMENTS } from './lib/image'
 import { warpPerspectiveFromImageData } from './lib/warp'
@@ -274,6 +274,105 @@ export default function App() {
     setSettings(s => ({ ...s, preset, cardWidthMm: p.widthMm, cardHeightMm: p.heightMm }))
   }
 
+  const downloadBlob = (blob, name) => {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const onExportProject = () => {
+    try {
+      const payload = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        settings,
+        annotations,
+        items: items.map(it => ({
+          ...it,
+          front: { ...(it.front || {}), processing: false, error: null },
+          back: { ...(it.back || {}), processing: false, error: null },
+        })),
+      }
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' })
+      downloadBlob(blob, `id-layout-project-${new Date().toISOString().slice(0, 10)}.json`)
+      showNotice('ok', 'تم حفظ ملف المشروع')
+    } catch (e) {
+      console.error(e)
+      showNotice('err', 'فشل حفظ المشروع')
+    }
+  }
+
+  const onImportProject = async (file) => {
+    if (!file) return
+    try {
+      const text = await file.text()
+      const data = JSON.parse(text)
+      if (!data || typeof data !== 'object' || !Array.isArray(data.items)) throw new Error('invalid project')
+
+      const safeSettings = { ...defaultSettings(), ...(data.settings || {}) }
+      const safeAnnotations = Array.isArray(data.annotations)
+        ? data.annotations
+            .map((a) => ({
+              id: a?.id || newId(),
+              text: String(a?.text || ''),
+              xMm: Number.isFinite(Number(a?.xMm)) ? Number(a.xMm) : 0,
+              yMm: Number.isFinite(Number(a?.yMm)) ? Number(a.yMm) : 0,
+              fontMm: Number.isFinite(Number(a?.fontMm)) ? Number(a.fontMm) : 4,
+              color: typeof a?.color === 'string' && a.color ? a.color : '#111827',
+            }))
+            .filter((a) => a.text.trim())
+        : []
+
+      const normSide = (s) => ({
+        ...emptySide(),
+        ...(s && typeof s === 'object' ? s : {}),
+        processing: false,
+        error: null,
+        adjustments: { ...DEFAULT_ADJUSTMENTS, ...((s && s.adjustments) || {}) },
+      })
+
+      const safeItems = data.items.map((it, idx) => {
+        const fallbackPreset = safeSettings.preset || 'national_id'
+        const presetKey = (it && it.preset && PRESETS[it.preset]) ? it.preset : fallbackPreset
+        const d = presetDims(presetKey)
+        const widthMm = Number.isFinite(Number(it?.widthMm)) ? Number(it.widthMm) : d.widthMm
+        const heightMm = Number.isFinite(Number(it?.heightMm)) ? Number(it.heightMm) : d.heightMm
+        const sides = it?.sides === 1 ? 1 : (it?.sides === 2 ? 2 : d.sides)
+        return {
+          ...newItem(it?.name || `وثيقة ${idx + 1}`, presetKey),
+          ...(it && typeof it === 'object' ? it : {}),
+          id: it?.id || newId(),
+          name: it?.name || `وثيقة ${idx + 1}`,
+          preset: presetKey,
+          widthMm,
+          heightMm,
+          sides,
+          dxMm: Number.isFinite(Number(it?.dxMm)) ? Number(it.dxMm) : 0,
+          dyMm: Number.isFinite(Number(it?.dyMm)) ? Number(it.dyMm) : 0,
+          front: normSide(it?.front),
+          back: normSide(it?.back),
+        }
+      })
+
+      // clear pending adjustment timers
+      Object.values(adjustTimers.current || {}).forEach((t) => clearTimeout(t))
+      adjustTimers.current = {}
+
+      setSettings(safeSettings)
+      setAnnotations(safeAnnotations)
+      setItems(safeItems.length ? safeItems : [newItem('وثيقة 1', safeSettings.preset || 'national_id')])
+      showNotice('ok', 'تم فتح المشروع للتعديل')
+    } catch (e) {
+      console.error(e)
+      showNotice('err', 'فشل فتح ملف المشروع')
+    }
+  }
+
   const onExportPdf = async () => {
     setBusy(true)
     try {
@@ -366,6 +465,13 @@ export default function App() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="no-print text-xs px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700">استخراج تلقائي (محلي)</span>
+            <button onClick={onExportProject} className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm">
+              <Save size={16} /> حفظ مشروع
+            </button>
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm cursor-pointer">
+              <FolderOpen size={16} /> فتح مشروع
+              <input type="file" accept=".json,application/json" className="hidden" onChange={(e) => { onImportProject(e.target.files?.[0]); e.target.value = '' }} />
+            </label>
             <button onClick={onPrint} className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm">
               <Printer size={16} /> طباعة
             </button>
