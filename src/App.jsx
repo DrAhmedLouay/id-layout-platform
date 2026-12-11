@@ -186,38 +186,42 @@ export default function App() {
 
   const adjustTimers = useRef({})
   const itemsRef = useRef(items)
+  const adjRef = useRef({})
   itemsRef.current = items
 
   const updateAdjustments = (id, side, patch) => {
-    let nextAdj = null
+    const key = `${id}:${side}`
+    const current = itemsRef.current.find(x => x.id === id)
+    const curSide = current?.[side] || {}
+    const base = curSide.processedBase || curSide.processed || curSide.src
+    const baseAdj = curSide.adjustments || adjRef.current[key] || DEFAULT_ADJUSTMENTS
+    const nextAdj = { ...baseAdj, ...patch }
+    adjRef.current[key] = nextAdj
+
     setItems(prev => prev.map(it => {
       if (it.id !== id) return it
-      const cur = it[side] || {}
-      nextAdj = { ...(cur.adjustments || DEFAULT_ADJUSTMENTS), ...patch }
-      return { ...it, [side]: { ...cur, adjustments: nextAdj } }
+      return { ...it, [side]: { ...(it[side] || {}), adjustments: nextAdj } }
     }))
 
-    const key = `${id}:${side}`
+    if (!base) return
     clearTimeout(adjustTimers.current[key])
     adjustTimers.current[key] = setTimeout(async () => {
-      const it = itemsRef.current.find(x => x.id === id)
-      const sideData = it?.[side]
-      const base = sideData?.processedBase || sideData?.processed || sideData?.src
-      const adj = sideData?.adjustments || nextAdj || DEFAULT_ADJUSTMENTS
-      if (!base) return
+      const snapAdj = adjRef.current[key]
+      const snapIt = itemsRef.current.find(x => x.id === id)
+      const snapBase = snapIt?.[side]?.processedBase || snapIt?.[side]?.processed || snapIt?.[side]?.src || base
+      if (!snapAdj || !snapBase) return
       try {
-        const out = await applyAdjustments(base, adj)
+        const out = await applyAdjustments(snapBase, snapAdj)
+        // apply only if this is still the latest adjustment
+        if (adjRef.current[key] !== snapAdj) return
         setItems(prev => prev.map(curIt => {
           if (curIt.id !== id) return curIt
-          const curAdj = curIt[side]?.adjustments || DEFAULT_ADJUSTMENTS
-          const same = curAdj.brightness === adj.brightness && curAdj.contrast === adj.contrast && curAdj.saturate === adj.saturate && curAdj.sharpness === adj.sharpness
-          if (!same) return curIt
           return { ...curIt, [side]: { ...curIt[side], processed: out.dataUrl, width: out.width, height: out.height } }
         }))
       } catch (_) {
         // ignore adjustment failure
       }
-    }, 80)
+    }, 60)
   }
 
   const openManualCrop = (id, side) => {
